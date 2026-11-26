@@ -15,7 +15,7 @@
 #include "move.h"
 
 namespace {
-std::size_t parsePositiveSize(const char* text, const char* name) {
+double parsePositiveSize(const char* text, const char* name, bool allowZero = false, bool decimal=false) {
     const std::string value(text);
     if (value.empty()) {
         throw std::invalid_argument(
@@ -23,20 +23,30 @@ std::size_t parsePositiveSize(const char* text, const char* name) {
     }
 
     for (char character : value) {
-        if (!std::isdigit(static_cast<unsigned char>(character))) {
+        if (!std::isdigit(static_cast<unsigned char>(character)) &&
+            !(decimal && character == '.')) {
             throw std::invalid_argument(
                 std::string(name) + " must be a positive integer");
         }
     }
 
     std::size_t consumed = 0;
+    if (decimal) {
+        const double parsed = std::stod(value, &consumed);
+        if (consumed != value.size() || (parsed == 0 && !allowZero)) {
+            throw std::invalid_argument(
+                std::string(name) + " must be a positive number");
+        }
+        return parsed;
+    }
+    
     const unsigned long long parsed = std::stoull(value, &consumed);
-    if (consumed != value.size() || parsed == 0 ||
+    if (consumed != value.size() || (parsed == 0 && !allowZero) ||
         parsed > std::numeric_limits<std::size_t>::max()) {
         throw std::invalid_argument(
             std::string(name) + " must be a positive integer");
     }
-    return static_cast<std::size_t>(parsed);
+    return static_cast<double>(parsed);
 }
 
 Board swapPlayers(const Board& board) {
@@ -144,13 +154,14 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    if (argc < 3 || argc > 11) {
+    if (argc < 3 || argc > 15) {
         std::cerr << "Usage: Nexus-match <model-A.onnx|heuristic> "
                      "<model-B.onnx|heuristic>"
                      " [games=20] [iterations-per-move=100] [max-plies=150]"
                      " [alternate-start|balanced|equal-resources|"
                      "normal-resources|reversed-resources]"
-                     " [--no-policy-A] [--no-policy-B] [priorScaleA=1.0] [priorScaleB=1.0]\n"
+                     "[--pruneK-A=0][--pruneK-B=0]"
+                     " [--no-policy-A] [--no-policy-B] [priorScaleA=1.0] [priorScaleB=1.0] [--cPuctA=1.414] [--cPuctB=1.414]\n"
                      "       Nexus-match <model.onnx> symmetry"
                      " [positions=32] [max-random-plies=40]\n";
         return 2;
@@ -160,8 +171,12 @@ int main(int argc, char* argv[]) {
         std::string matchMode;
         bool policyPriorsAEnabled = true;
         bool policyPriorsBEnabled = true;
-        double priorScaleA = 1.0;
-        double priorScaleB = 1.0;
+        double priorScaleA = 30.0;
+        double priorScaleB = 30.0;
+        double cPuctA = 1.414;
+        double cPuctB = 1.414;
+        int pruneKA = 0;
+        int pruneKB = 0;
         int scaleCounter = 0;
         for (int argument = 6; argument < argc; ++argument) {
             const std::string option = argv[argument];
@@ -174,10 +189,25 @@ int main(int argc, char* argv[]) {
                         "Specify at most one match/resource mode");
                 }
                 matchMode = option;
+            } else if (option == "--pruneK-A") {
+                pruneKA = static_cast<int>(parsePositiveSize(argv[argument + 1], "pruneK-A", true));
+                ++argument;
+                std::cout << "PruneK-A set to " << pruneKA << std::endl;
+            } else if (option == "--pruneK-B") {
+                pruneKB = static_cast<int>(parsePositiveSize(argv[argument + 1], "pruneK-B", true));
+                ++argument;
+                std::cout << "PruneK-B set to " << pruneKB << std::endl;
             } else if (option == "--no-policy-A") {
                 policyPriorsAEnabled = false;
             } else if (option == "--no-policy-B") {
                 policyPriorsBEnabled = false;
+            } else if (option == "--cPuctA") {
+                cPuctA = static_cast<double>(parsePositiveSize(argv[argument + 1], "cPuctA", false, true));
+                ++argument;
+            } else if (option == "--cPuctB") {
+                cPuctB = static_cast<double>(parsePositiveSize(argv[argument + 1], "cPuctB", false, true));
+                ++argument;
+                std::cout << "cPuctB set to " << cPuctB << std::endl;
             } else {
                 bool conversionSuccess = false;
                 double value = 0.0;
@@ -200,8 +230,10 @@ int main(int argc, char* argv[]) {
 
                     if (scaleCounter == 0) {
                         priorScaleA = value;
+                        std::cout << "Prior scale A is set to " << priorScaleA << std::endl;
                     } else if (scaleCounter == 1) {
                         priorScaleB = value;
+                        std::cout << "Prior scale B is set to " << priorScaleB << std::endl;
                     } else {
                         throw std::invalid_argument(
                             "Specify at most two prior scale numbers");
@@ -215,8 +247,30 @@ int main(int argc, char* argv[]) {
         }
         const std::size_t games =
             argc > 3 ? parsePositiveSize(argv[3], "games") : 20;
-        const std::size_t iterations =
-            argc > 4 ? parsePositiveSize(argv[4], "iterations") : 100;
+        std::size_t iterationsA = 0;
+        std::size_t iterationsB = 0;
+        bool hasIterationsB = false;
+        std::string iterations =
+            argc > 4 ? argv[4] : "100";
+        std::size_t dashPos = iterations.find("-");
+        if (dashPos != std::string::npos) {
+            if (dashPos == 0) {
+                throw std::runtime_error("Cannot use negative iterations");
+            }
+
+            std::string A = iterations.substr(0, dashPos);
+            std::string B = iterations.substr(dashPos + 1);
+
+            if (B.empty()) {
+               throw std::runtime_error("Must have a second argument for iterations: [iterations-A]-[iterations-B] or default: [iterations]");
+            }
+            
+            iterationsA = parsePositiveSize(A.c_str(), "iterations-A");
+            iterationsB = parsePositiveSize(B.c_str(), "iterations-B");
+        } else {
+            iterationsA = parsePositiveSize(iterations.c_str(), "iterations");
+            iterationsB = iterationsA;
+        }
         const std::size_t maxPlies =
             argc > 5 ? parsePositiveSize(argv[5], "max-plies") : 150;
         const bool alternateStartingPlayer =
@@ -236,8 +290,8 @@ int main(int argc, char* argv[]) {
             throw std::invalid_argument(
                 "Equal-resources mode requires a game count divisible by 4");
         }
-        if (iterations > static_cast<std::size_t>(
-                             std::numeric_limits<int>::max())) {
+        if (iterationsA > static_cast<std::size_t>(std::numeric_limits<int>::max())
+            || iterationsB > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
             throw std::invalid_argument(
                 "iterations exceeds the supported integer range");
         }
@@ -245,12 +299,17 @@ int main(int argc, char* argv[]) {
         InferenceRuntime runtime;
         InferenceEngine modelA;
         InferenceEngine modelB;
+        modelA.setcPuct(cPuctA);
+        modelB.setcPuct(cPuctB);
         const bool useHeuristicA = std::string(argv[1]) == "heuristic";
         const bool useHeuristicB = std::string(argv[2]) == "heuristic";
+        std::cout << "cPuctA: " << cPuctA << " | cPuctB: " << cPuctB << std::endl;
         std::cout << "Policy priors: Model A "
                   << (policyPriorsAEnabled ? "enabled" : "disabled")
                   << ", Model B "
-                  << (policyPriorsBEnabled ? "enabled" : "disabled") << '\n';
+                  << (policyPriorsBEnabled ? "enabled" : "disabled") << '\n'
+                  << "A Iterations: " << iterationsA
+                  << " | B Iterations: " << iterationsB << '\n';
 
         if (useHeuristicA) {
             std::cout << "Model A: built-in heuristic evaluator\n";
@@ -269,17 +328,22 @@ int main(int argc, char* argv[]) {
             std::cout << "Model B: built-in heuristic evaluator\n";
         }
 
+
+
         MatchManager manager;
         const MatchResults results = manager.runSPRTParallel(
             useHeuristicA ? nullptr : &modelA,
             useHeuristicB ? nullptr : &modelB,
             games,
-            static_cast<int>(iterations),
+            static_cast<int>(iterationsA),
+            static_cast<int>(iterationsB),
             maxPlies,
             policyPriorsAEnabled,
             policyPriorsBEnabled,
             priorScaleA,
-            priorScaleB
+            priorScaleB,
+            pruneKA,
+            pruneKB
         );
 
         std::cout << "\nFinal results\n"

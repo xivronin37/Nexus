@@ -7,6 +7,7 @@
 #include <atomic>
 #include <vector>
 #include <sstream>
+#include <chrono>
 
 #include "../board.h"
 #include "../move.h"
@@ -17,7 +18,8 @@ MatchResults MatchManager::runGame(
     InferenceEngine* modelA,
     InferenceEngine* modelB,
     int gameIndex,
-    int iterationsPerMove,
+    int iterationsA,
+    int iterationsB,
     std::size_t maxPlies,
     int maxGames,
     bool alternateStartingPlayer,
@@ -26,9 +28,11 @@ MatchResults MatchManager::runGame(
     bool policyPriorsAEnabled,
     bool policyPriorsBEnabled,
     double priorScaleA,
-    double priorScaleB
+    double priorScaleB,
+    int pruneKA,
+    int pruneKB
     ) {
-    if (iterationsPerMove <= 0 || maxPlies == 0) {
+    if (iterationsA <= 0 || iterationsB <= 0 || maxPlies == 0) {
         throw std::invalid_argument("Iterations per move and maximum plies must be positive");
     }
 
@@ -43,6 +47,8 @@ MatchResults MatchManager::runGame(
     modelAMcts.priorScale = priorScaleA;
     modelBMcts.setPolicyPriorsEnabled(policyPriorsBEnabled);
     modelBMcts.priorScale = priorScaleB;
+    modelAMcts.cPuct = modelA ? modelA->getcPuct() : 1.414;
+    modelBMcts.cPuct = modelB ? modelB->getcPuct() : 1.414;
     MatchResults results;
 
     Board board;
@@ -63,6 +69,11 @@ MatchResults MatchManager::runGame(
     const bool modelAIsPlayerOne = gameIndex % 2 == 0;
     std::size_t plies = 0;
     int winner = 0;
+    double timeA = 0; // in ms
+    double timeB = 0; // in ms
+    int movesA = 0;
+    int movesB = 0;
+    
 
     while (plies < maxPlies) {
         winner = mover.isGameOver(board);
@@ -83,7 +94,13 @@ MatchResults MatchManager::runGame(
             std::uniform_int_distribution idx(0, static_cast<int>(legalMoves.size()) - 1);
             move = legalMoves[idx(gen)];
         } else {
-            move = currentMcts.findBestMove(board, iterationsPerMove);
+                int iterations = currentPlayerIsModelA ? iterationsA : iterationsB;
+                auto start = std::chrono::steady_clock::now();
+                move = currentMcts.findBestMove(board, iterations, currentPlayerIsModelA ? pruneKA : pruneKB);
+                auto end = std::chrono::steady_clock::now();
+                auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
+                (currentPlayerIsModelA ? timeA : timeB) += duration;
+                (currentPlayerIsModelA ? movesA : movesB)++;
         }
 
         if (!mover.isLegal(board, move)) {
@@ -160,6 +177,8 @@ MatchResults MatchManager::runGame(
         ++results.modelBWins;
     }
 
+    double timeAPerMove = (timeA / 1000.0) / plies;
+    double timeBPerMove = (timeB / 1000.0) / plies;
     std::ostringstream oss;
     oss << "Game " << (gameIndex + 1) << '/' << maxGames
                 << ": " << (modelAWon
@@ -167,33 +186,45 @@ MatchResults MatchManager::runGame(
                     : modelB != nullptr ? "Model B" : "Heuristic")
                 << " won as Player " << winner
                 << (playerOneStarts ? " (Player 1 started)" : " (Player 2 started)")
-                << (resourcesDiffer
-                    ? playerOneHasExtraStick
-                        ? " (Player 1 had extra stick)"
-                        : " (Player 2 had extra stick)"
-                    : " (equal sticks)")
+                << (resourcesDiffer ? playerOneHasExtraStick ? " (Player 1 had extra stick)" : " (Player 2 had extra stick)" : "")
                 << " after " << plies << " plies" << " | Final: points P1=" << board.ptsOne
                 << " P2=" << board.ptsTwo
                 << ", resources P1=" << board.stonesOne << " stones/"
                 << board.sticksOne << " sticks, P2=" << board.stonesTwo
                 << " stones/" << board.sticksTwo << " sticks, ended by "
-                << (winner == 0 ? "ply limit" : endedByScore ? "score threshold" : "no legal moves");
+                << (winner == 0 ? "ply limit" : endedByScore ? "score threshold" : "no legal moves") << "\n";
     {
         std::lock_guard<std::mutex> lk(coutMutex);
         std::cout << oss.str() << std::endl;
+        std::cout << "Model A Hash Stats:" << std::endl;
+        HashStats modelAHashStats = modelAMcts.printHashStats();
+        withinSearch += modelAHashStats.withinSearch;
+        acrossSearch += modelAHashStats.acrossSearch;
+        totalBoards += modelAHashStats.totalBoards;
+        std::cout << std::endl;
+        std::cout << "Model B Hash Stats:" << std::endl;
+        HashStats modelBHashStats = modelBMcts.printHashStats();
+        withinSearch += modelBHashStats.withinSearch;
+        acrossSearch += modelBHashStats.acrossSearch;
+        totalBoards += modelBHashStats.totalBoards;
     }
 
     results.gamesPlayed++;
+    results.timeA = timeA;
+    results.timeB = timeB;
+    results.movesA = movesA;
+    results.movesB = movesB;
+    results.ply = plies;
 
     return results;
 }
-
 
 MatchResults MatchManager::run(
     InferenceEngine* modelA,
     InferenceEngine* modelB,
     std::size_t games,
-    int iterationsPerMove,
+    int iterationsA,
+    int iterationsB,
     std::size_t maxPlies,
     bool alternateStartingPlayer,
     bool alternateResourceAdvantage,
@@ -201,9 +232,11 @@ MatchResults MatchManager::run(
     bool policyPriorsAEnabled,
     bool policyPriorsBEnabled,
     double priorScaleA,
-    double priorScaleB
+    double priorScaleB,
+    int pruneKA,
+    int pruneKB
     ) {
-    if (games == 0 || iterationsPerMove <= 0 || maxPlies == 0) {
+    if (games == 0 || iterationsA <= 0 || iterationsB <= 0 || maxPlies == 0) {
         throw std::invalid_argument("Games, iterations per move, and maximum plies must be positive");
     }
 
@@ -213,7 +246,8 @@ MatchResults MatchManager::run(
         MatchResults gameResult = runGame(modelA,
             modelB,
             gameIndex,
-            iterationsPerMove,
+            iterationsA,
+            iterationsB,
             maxPlies,
             games,
             alternateStartingPlayer,
@@ -222,7 +256,10 @@ MatchResults MatchManager::run(
             policyPriorsAEnabled,
             policyPriorsBEnabled,
             priorScaleA,
-            priorScaleB);
+            priorScaleB,
+            pruneKA,
+            pruneKB
+            );
         
         results.modelAWins += gameResult.modelAWins;
         results.modelBWins += gameResult.modelBWins;
@@ -248,14 +285,17 @@ MatchResults MatchManager::runSPRT(
     InferenceEngine* modelA,
     InferenceEngine* modelB,
     std::size_t maxGames,
-    int iterationsPerMove,
+    int iterationsA,
+    int iterationsB,
     std::size_t maxPlies,
     bool policyPriorsAEnabled,
     bool policyPriorsBEnabled,
     double priorScaleA,
-    double priorScaleB
+    double priorScaleB,
+    int pruneKA,
+    int pruneKB
     ) {
-    if (maxGames == 0 || iterationsPerMove <= 0 || maxPlies == 0) {
+    if (maxGames == 0 || iterationsA <= 0 || iterationsB <= 0 || maxPlies == 0) {
         throw std::invalid_argument("Max games, iterations per move, and maximum plies must be positive");
     }
 
@@ -274,7 +314,8 @@ MatchResults MatchManager::runSPRT(
             modelA,
             modelB,
             gameIndex,
-            iterationsPerMove,
+            iterationsA,
+            iterationsB,
             maxPlies,
             maxGames,
             true,
@@ -283,7 +324,8 @@ MatchResults MatchManager::runSPRT(
             policyPriorsAEnabled,
             policyPriorsBEnabled,
             priorScaleA,
-            priorScaleB);
+            priorScaleB
+            );
         
         results.modelAWins += gameResult.modelAWins;
         results.modelBWins += gameResult.modelBWins;
@@ -344,14 +386,17 @@ MatchResults MatchManager::runSPRTParallel(
     InferenceEngine* modelA,
     InferenceEngine* modelB,
     std::size_t maxGames,
-    int iterationsPerMove,
+    int iterationsA,
+    int iterationsB,
     std::size_t maxPlies,
     bool policyPriorsAEnabled,
     bool policyPriorsBEnabled,
     double priorScaleA,
-    double priorScaleB
+    double priorScaleB,
+    int pruneKA,
+    int pruneKB
     ) {
-    if (maxGames == 0 || iterationsPerMove <= 0 || maxPlies == 0) {
+    if (maxGames == 0 || iterationsA <= 0 || iterationsB <= 0 || maxPlies == 0) {
         throw std::invalid_argument("Max games, iterations per move, and maximum plies must be positive");
     }
 
@@ -381,7 +426,8 @@ MatchResults MatchManager::runSPRTParallel(
                     modelA,
                     modelB,
                     idx,
-                    iterationsPerMove,
+                    iterationsA,
+                    iterationsB,
                     maxPlies,
                     maxGames,
                     true,
@@ -390,7 +436,10 @@ MatchResults MatchManager::runSPRTParallel(
                     policyPriorsAEnabled,
                     policyPriorsBEnabled,
                     priorScaleA,
-                    priorScaleB);
+                    priorScaleB,
+                    pruneKA,
+                    pruneKB
+                    );
 
                 {   // lock scope
                     std::lock_guard<std::mutex> lock(m);
@@ -414,6 +463,11 @@ MatchResults MatchManager::runSPRTParallel(
                         results.playerTwoWinsWithExtraStick += g.playerTwoWinsWithExtraStick;
                         results.playerOneWinsWithoutExtraStick += g.playerOneWinsWithoutExtraStick;
                         results.playerTwoWinsWithoutExtraStick += g.playerTwoWinsWithoutExtraStick;
+                        results.timeA += g.timeA;
+                        results.timeB += g.timeB;
+                        results.movesA += g.movesA;
+                        results.movesB += g.movesB;
+                        results.ply += g.ply;
                         
                         if (g.modelAWins == 1) {
                             results.llr += winStep;
@@ -462,6 +516,18 @@ MatchResults MatchManager::runSPRTParallel(
     };
 
     std::vector<std::thread> parallel;
+    bool isNullptrA = false;
+    bool isNullptrB = false;
+    if (modelA != nullptr) {
+        modelA->resetStats();
+    } else {
+        isNullptrA = true;
+    }
+    if (modelB != nullptr) {
+        modelB->resetStats();
+    } else {
+        isNullptrB = true;
+    }
 
     for (int i = 0; i < 6; i++) {
         parallel.emplace_back(worker);
@@ -479,7 +545,29 @@ MatchResults MatchManager::runSPRTParallel(
         results.gamesPlayed = nextToProcess;
     }
 
+    double timeAMove = (results.timeA / 1000.0) / results.ply;
+    double timeBMove = (results.timeB / 1000.0) / results.ply;
+
+    auto statsA = !isNullptrA ? modelA->stats() : InferenceEngine::InferenceStats{};
+    auto statsB = !isNullptrB ? modelB->stats() : InferenceEngine::InferenceStats{};
+
+    std::cout << "A: " << timeAMove << "s per move\n";
+    std::cout << "B: " << timeBMove << "s per move\n";
+    std::cout << "Ratio A to B: " << (timeAMove / timeBMove) << "\n";
+    std::cout << "------------------\n";
+    std::cout << "Boards per move | A: " << (!isNullptrA ? static_cast<double>(statsA.totalBoards) / results.movesA : -1)
+    << " | B: " << (!isNullptrB ? static_cast<double>(statsB.totalBoards) / results.movesB : -1) << "\n";
+    std::cout << "Inference time per board (microseconds) | A: " << (!isNullptrA ? static_cast<double>(statsA.totalInferenceTime) / (1000 * statsA.totalBoards) : -1)
+    << " | B: " << (!isNullptrB ? static_cast<double>(statsB.totalInferenceTime) / (1000 * statsB.totalBoards) : -1) << "\n";
+    std::cout << "Inference time per move (ms) | A: " << (!isNullptrA ? static_cast<double>(statsA.totalInferenceTime) / (1000000 * results.movesA) : -1)
+    << " | B: " << (!isNullptrB ? static_cast<double>(statsB.totalInferenceTime) / (1000000 * results.movesB) : -1) << "\n";
+    std::cout << "Board calls | A: " << (!isNullptrA ? statsA.boardCalls : -1) << " | B: " << (!isNullptrB ? statsB.boardCalls : -1) << "\n";
+    std::cout << "Batch calls | A: " << (!isNullptrA ? statsA.batchCalls : -1) << " | B: " << (!isNullptrB ? statsB.batchCalls : -1) << "\n";
+    std::cout << "Policy calls | A: " << (!isNullptrA ? statsA.policyCalls : -1) << " | B: " << (!isNullptrB ? statsB.policyCalls : -1) << "\n";
+    std::cout << "------------------\n";
+    std::cout << "Hash stats | withinSearch: " << withinSearch << " | acrossSearch: " << acrossSearch << " | totalBoards: " << totalBoards << " | Hit: " << 100 * (totalBoards != 0 ? static_cast<double>(withinSearch + acrossSearch) / totalBoards : 0) << "%" << "\n";
     std::cout << "Run completed." << std::endl;
+
 
     return results;
 }

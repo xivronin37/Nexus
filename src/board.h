@@ -31,4 +31,7 @@ class Board {
         std::vector<StickRef> findConnections(int row, int col) const;
         std::pair<int, int> parseCoord(const std::string& s);
         void reset();
+
+        uint64_t getHash() const;
+        std::string exportToString() const;
 };

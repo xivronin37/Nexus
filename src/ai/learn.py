@@ -1,4 +1,5 @@
-from network import canonicalizeFeatures, fromExport
+from network import Network, canonicalizeFeatures, fromExport
+from tools import constantPredictor, evalModelPerformance
 import network as nt
 import numpy as np
 import argparse
@@ -9,29 +10,37 @@ import time
 import random
 import math
 import torch
+from torch.utils.data import DataLoader, TensorDataset
 import threading
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from multiprocessing import Lock
+from tools import runDiagnostic
+
 
 stdoutLock = Lock()
 
 script_dir = os.path.dirname(os.path.abspath(__file__))
 exe_path = os.path.abspath(os.path.join(script_dir, "..", "..", "Nexus-cli.exe"))
 INITIAL_WEIGHTS_PATH = os.path.abspath(
-    os.path.join(script_dir, "..", "..", "arcturus_weights_gen4.pt")
+    os.path.join(script_dir, "..", "..", "testGen7.pt")
 )
 MODEL_PATH = os.path.abspath(
-    os.path.join(script_dir, "..", "..", "arcturus_weights_gen4.onnx")
+    os.path.join(script_dir, "..", "..", "arcturus_weights_gen7.onnx")
 )
 
 NEW_MODEL_PATH = os.path.abspath(
-    os.path.join(script_dir, "..", "..", "arcturus_weights_gen5.onnx")
+    os.path.join(script_dir, "..", "..", "arcturus_weights_gen8n.onnx")
 )
 WEIGHTS_PATH = os.path.abspath(
-    os.path.join(script_dir, "..", "..", "arcturus_weights_gen5.pt")
+    os.path.join(script_dir, "..", "..", "arcturus_weights_gen8n.pt")
+)
+SCRATCH_PATH = os.path.abspath(
+    os.path.join(script_dir, "..", "..", "scratchPath.onnx")
 )
 CHECKPOINT_DIR = os.path.abspath(os.path.join(script_dir, "checkpoints", "gen4"))
-BUFFER_PATH = os.path.join(script_dir, "replay_buffer_14ch.pt")
+OLD_BUFFER_PATH = os.path.join(script_dir, "replay_buffer_14ch.pt")
+BUFFER_PATH = os.path.join(script_dir, "replayBuffer.pt")
 HELDOUT_DATA_PATH = os.path.join(script_dir, "heldout_heuristic_14ch.pt")
 NN_HOLDOUT_PATH = os.path.join(script_dir, "nn_holdout.pt")
 EVALUATION_DATA_PATH = os.path.join(script_dir, "eval_comparison_14ch.pt")
@@ -39,9 +48,10 @@ PRIORS_PATH = os.path.join(script_dir, "priorsData_gen3.pt")
 GAMES_LOG_PATH = os.path.abspath(os.path.join(script_dir, "..", "..", "games.txt"))
 
 FIRST_MOVES_TO_LOG = 10
-MAX_BUFFER_STATES = 50000  # Enforce rolling window cap
-SAMPLE_TRAIN_SIZE = 5000  # Number of random items pulled for mini-batches
+MAX_BUFFER_STATES = 150000  # Enforce rolling window cap
+SAMPLE_TRAIN_SIZE = 50000  # Number of random items pulled for mini-batches
 POLICY_K = 30
+MAX_POLICY_ID = 66060
 games_log_lock = threading.Lock()
 
 totalMoves = 0
@@ -219,6 +229,115 @@ def effectiveMoves(p):
     pLogP = torch.where(p > 0, p * torch.log(p), torch.tensor(0.0))
     return torch.exp(-torch.sum(pLogP, dim=1))
 
+def buildScores(lookup=PRIORS_PATH, policyBuffer=None):
+    if not os.path.isfile(lookup):
+        raise RuntimeError("Lookup path is not a file")
+    if not policyBuffer:
+        raise RuntimeError("Policy buffer is empty or not provided")
+
+    if policyBuffer:
+        priorsData = torch.load(PRIORS_PATH, weights_only=False)
+        priorsDict = {}
+        for priorPack in priorsData:
+            features, parsedPriors, gameId = priorPack
+            hashedFeatures = zlib.crc32(np.array(features, dtype=np.float32).tobytes())
+            priorsDict[hashedFeatures] = parsedPriors
+
+        policyData = []
+        policyValidationData = []
+        validationWithIds = []
+        for features, distribution, gameId in policyBuffer:
+            hashNum = zlib.crc32(str(gameId).encode())
+            hashedFeatures = zlib.crc32(np.array(features, dtype=np.float32).tobytes())
+            if hashedFeatures not in priorsDict:
+                continue
+
+            sample = (features, distribution, priorsDict[hashedFeatures])
+
+            if hashNum % 10 == 0:
+                policyValidationData.append(sample)
+                validationWithIds.append((features, distribution, gameId))
+            else:
+                policyData.append(sample)
+
+        return policyData, policyValidationData, validationWithIds
+    else:
+        raise RuntimeError("Cannot build scores with empty policy replay buffer")
+
+def policyTargetPerformance():
+    _, policyReplayBuffer = loadReplayBuffers()
+    net = Network.specificBuild(INITIAL_WEIGHTS_PATH)
+    print("TESTING: ON")
+
+    if policyReplayBuffer:
+        policyData = []
+        policyValidationData = []
+        validationWithIds = []
+        for features, distribution, gameId in policyReplayBuffer:
+            sample = (features, distribution)
+            hashNum = zlib.crc32(str(gameId).encode())
+            if hashNum % 10 == 0:
+                policyValidationData.append(sample)
+                validationWithIds.append((features, distribution, gameId))
+            else:
+                policyData.append(sample)
+
+        priorsData = torch.load(PRIORS_PATH, weights_only=False)
+        priorsDict = {}
+        for priorPack in priorsData:
+            features, parsedPriors, gameId = priorPack
+            hashedFeatures = zlib.crc32(np.array(features, dtype=np.float32).tobytes())
+            priorsDict[hashedFeatures] = parsedPriors
+        
+        matched = []
+        lossTotal = 0
+        entropyTotal = 0
+        top1hits = 0
+        top5hits = 0
+        missed = 0
+        for features, distribution, gameId in validationWithIds:
+            hashedFeatures = zlib.crc32(np.array(features, dtype=np.float32).tobytes())
+            key = hashedFeatures
+
+            if key in priorsDict:
+                priors = priorsDict[key]
+                matched.append((features, distribution, priors))
+                builtDict = priorsBuilder(priors, 30)
+
+                restricted = {}
+                
+                for k in distribution.keys():
+                    restricted[k] = builtDict.get(k, 1e-12)
+                total = sum(restricted.values())
+
+                lossDict = {}
+                for k in restricted.keys():
+                    lossDict[k] = restricted[k] / total
+
+                for k in lossDict.keys():
+                    lossTotal += distribution[k] * -math.log(lossDict[k])
+
+                for p in distribution.values():
+                    if p > 0:
+                        entropyTotal += p * -math.log(p)
+
+                distHigh = max(distribution, key=distribution.get)
+                lossHigh = max(lossDict, key=lossDict.get)
+                if distHigh == lossHigh:
+                    top1hits += 1
+                lossFive = sorted(lossDict, key=lossDict.get, reverse=True)[:5]
+                if distHigh in lossFive:
+                    top5hits += 1
+            else:
+                missed += 1
+
+        print(f"Matched length: {len(matched)}")
+        print(f"Missed: {missed}")
+        print(f"Cross-entropy: {lossTotal / len(matched):.3f}")
+        print(f"Target entropy: {entropyTotal / len(matched):.3f}")
+        print(f"Top 1: {top1hits / len(matched):.3%}")
+        print(f"Top-5: {top5hits / len(matched):.3%}")
+
 def parseEvaluation(line, context):
     value_text = line.strip()
     if value_text.lower() == "null":
@@ -293,14 +412,12 @@ def runGame(
     gameSeed = currentTime + id
     rng = random.Random(gameSeed)
 
-    isOpeningPly = True
 
     try:
         while ply < max_plies:
             global totalPly
             totalPly += 1
-            if ply > opening_plies:
-                isOpeningPly = False
+            useRandom = ply < opening_plies
             
             engine.stdin.write("export\n")
             engine.stdin.flush()
@@ -342,7 +459,7 @@ def runGame(
             go_command = f"go {iterations_per_move}"
             if collect_policy_targets:
                 go_command += " visits"
-            if ply < opening_plies:
+            if useRandom:
                 moveSeed = rng.randrange(1 << 31)
                 engine.stdin.write(f"random {moveSeed}\n")
                 engine.stdin.flush()
@@ -367,7 +484,7 @@ def runGame(
                     f"Nexus CLI returned an invalid move in game {id}, "
                     f"ply {ply}: {move_text!r}"
                 )
-            if collect_policy_targets and not isOpeningPly:
+            if collect_policy_targets and not useRandom:
                 distribution_line = engine.stdout.readline()
                 if not distribution_line:
                     raise RuntimeError(
@@ -435,8 +552,8 @@ def runGame(
     global totalMoves
     totalMoves += length
     value_positions = [
-        (features, targetForPosition(winner, is_player_one_turn))
-        for features, is_player_one_turn in positions
+        (features, targetForPosition(winner, is_player_one_turn), id, plyIndex, is_player_one_turn)
+        for plyIndex, (features, is_player_one_turn) in enumerate(positions)
     ]
     evaluation_data = [
         (
@@ -532,7 +649,7 @@ def train(
     games,
     workers=4,
     model_path=MODEL_PATH,
-    first_game_id=1,
+    first_game_id=100966,
     iterations=200,
     collect_policy_targets=False,
     collect_evaluations=False,
@@ -576,13 +693,14 @@ def train(
         for gameResult in results:
             gameData = gameResult["gameData"]
             foundIndeterminate = False
-            for _, target in gameData:
+            for _, target, _, _, _ in gameData:
                 if target not in (-1, 0, 1):
                     foundIndeterminate = True
                     break
             if foundIndeterminate:
                 continue
-            data.extend(gameData)
+            data.extend((features, target, (collection_id, gameId), plyIndex, is_player_one_turn)
+                    for features, target, gameId, plyIndex, is_player_one_turn in gameData)
             if collect_policy_targets:
                 gamePolicyData = gameResult["policy"]
                 policy_data.extend(
@@ -724,8 +842,8 @@ def loadReplayBuffers():
             raise ValueError(f"Unsupported replay-buffer format in {BUFFER_PATH}")
         return (
             [
-                (canonicalizeFeatures(features), target)
-                for features, target in value_buffer
+                (canonicalizeFeatures(features), target, gameId, plyIndex, isPlayerOneTurn)
+                for features, target, gameId, plyIndex, isPlayerOneTurn in value_buffer
             ],
             [
                 (canonicalizeFeatures(features), distribution, game_id)
@@ -821,8 +939,7 @@ def evaluateHeuristicHoldout(games, workers, checkpoint_path):
             f"Evaluation checkpoint does not exist: {checkpoint_path}"
         )
 
-    net = nt.Network()
-    net.loadModel(checkpoint_path)
+    net = Network.specificBuild(checkpoint_path)
     net.eval()
 
     print(
@@ -885,11 +1002,68 @@ def evaluateHeuristicHoldout(games, workers, checkpoint_path):
         f"{squared_error / total_count:.6f}"
     )
 
+def evalCkptOnHoldout(path, checkpoint):
+    if not os.path.isfile(path):
+        raise RuntimeError("No path to load.")
+    if not os.path.isfile(checkpoint):
+        raise RuntimeError("Cannot load a model that does not exist.")
+
+    net = Network.specificBuild(checkpoint)
+    net.eval()
+
+    gameData = torch.load(path, weights_only=False)
+    for _, target in gameData:
+            if target not in (-1, 0, 1):
+                raise ValueError("Game with indeterminate state found in holdout data")
+            
+    replayBuffer = loadReplayBuffer()
+    modified = [(features, target) for features, target, _, _, _ in replayBuffer]
+    for _, target in modified:
+            if target not in (-1, 0, 1):
+                raise ValueError("Game with indeterminate state found in replay buffer")
+    unseen, overlap, duplicate = unseenHoldoutData(modified, gameData)
+    squared_error = 0.0
+    total = 0
+    batchSize = 256
+    with torch.no_grad():
+        for start in range(0, len(unseen), batchSize):
+            batch = unseen[start:start + batchSize]
+            inputs = torch.tensor(
+                [features for features, _ in batch],
+                dtype=torch.float32,
+            )
+            targets = torch.tensor(
+                [target for _, target in batch],
+                dtype=torch.float32,
+            )
+            predictions, _ = net(inputs)
+            predictions = predictions.squeeze(1)
+            errors = (predictions - targets) ** 2
+            squared_error += errors.sum().item()
+            total += len(batch)
+    
+    valMse = squared_error / total
+
+    trainTargets = [target for _, target in modified]
+    valTargets = [target for _, target in unseen]
+    constDict = constantPredictor(trainTargets, valTargets)
+    evalDict = evalModelPerformance(valMse, constDict["fairMse"])
+    print("Model performance evaluated.\n------------")
+    for k, v in evalDict.items():
+        print(f"{k} -> {v}")
+    print("------------")
+    for k, v in constDict.items():
+        print(f"{k} -> {v}")
+    print(f"ValMse: {valMse}")
+
+    return constDict, evalDict
+
 def genHoldout(games=150, workers=6, iterations=200, opening_plies=8, holdoutPath=NN_HOLDOUT_PATH):
     """Generate holdout data with neural network."""
     parent_dir = os.path.dirname(holdoutPath)
     if parent_dir:
         os.makedirs(parent_dir, exist_ok=True)
+    print(f"Using model at this path: {MODEL_PATH}")
     print(f"Collecting {games} games for holdout data.")
     raw = train(
         games,
@@ -900,32 +1074,160 @@ def genHoldout(games=150, workers=6, iterations=200, opening_plies=8, holdoutPat
         opening_plies=opening_plies
     )
     gameData = raw["gameData"]
-    torch.save(gameData, holdoutPath)
+    origLength = len(gameData)
+    data = [(features, target) for features, target, _, _, _ in gameData if target in (-1, 0, 1)]
+    newLength = len(data)
+    if newLength != origLength:
+        print(f"Raw data length: {origLength}")
+        print(f"Modified data length: {newLength}")
+    if not data:
+        raise RuntimeError("Holdout data is empty")
+    torch.save(data, holdoutPath)
     print(f"Saved heldout positions to path: {holdoutPath}")
 
-def collectPriors(games, workers, path, model_path, iterations=200):
+def collectPriors(games, workers, path, model_path, iterations=200, policyToggle=False):
     if os.path.isfile(path):
         currentFile = torch.load(path)
         print(f"{path} loaded successfully.")
     else:
         currentFile = []
         print(f"Creating new dataset at {path}")
-    
+
+    maxId = 1000
+
+    if policyToggle:
+        valueBuffer, policyBuffer = loadReplayBuffers()
+        if policyBuffer:
+            maxId = max(policyBuffer, key=lambda x: x[2][1])[2][1]
+
     rawData = train(
             games,
             workers,
             model_path=model_path,
-            use_model=True,
-            first_game_id=1001,
+            first_game_id=maxId + 1,
             iterations=iterations,
-            collect_priors=True
+            collect_priors=True,
+            collect_policy_targets=policyToggle
     )
 
     priors = rawData["priors"]
     currentFile.extend(priors)
+    if policyToggle:
+        policyBuffer.extend(rawData["policy"])
+        saveReplayBuffers(valueBuffer, policyBuffer)
     torch.save(currentFile, path)
     print(f"Priors saved.")
 
+def backwardPassLambda(rows, VSlice, lambdaNum):
+    label = {}
+    for t in range(len(rows) - 1, -1, -1):
+        if t == len(rows) - 1:
+            label[t] = rows[-1][1]
+        else:
+            label[t] = (1 - lambdaNum) * VSlice[t + 1] + lambdaNum * label[t+1]
+            if rows[t][4] != rows[t+1][4]:
+                label[t] = -label[t]
+
+    return [label[t] for t in range(len(rows))]
+
+def lambdaReturn(lambdaNum):
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    VPath = os.path.join(script_dir, f"V.pt")
+    VDict = {}
+    if os.path.isfile(VPath):
+        VDict = torch.load(VPath, weights_only=False)
+    else:
+        print("No file found to load V.")
+
+
+    value, _ = loadReplayBuffers()
+    groupDict = {}
+    offsets = {}
+    # Group by unique ids
+    for row in value:
+        uniqueId = row[2]
+        groupDict.setdefault(uniqueId, []).append(row)
+
+    # Sort by ply
+    for pairId in groupDict:
+        groupDict[pairId].sort(key=lambda x: x[3])
+
+    for pair_id, rows in groupDict.items():
+        plies = [row[3] for row in rows]
+        n = len(plies)
+        
+        # 2. Check if the plies match range(n) perfectly
+        assert plies == list(range(n)), f"Assertion failed. Group {pair_id} is missing plies or out of order. Expected range(0, {n}), but got: {plies}"
+
+    counter = 0
+    allFeatures = []
+    for pairId in groupDict:
+        start = counter
+        rows = groupDict[pairId]
+        allFeatures.extend(row[0] for row in rows)
+        end = start + len(rows)
+        offsets[pairId] = (start, end)
+        counter = end
+
+    assert end == len(allFeatures), f"Assertion failed. End count does not match length of all features."
+
+    if VDict:
+        collected_values = VDict["V"]
+    else:
+        net = Network.specificBuild(INITIAL_WEIGHTS_PATH)
+        net.eval()
+
+        with torch.no_grad():
+            stackedFeatures = torch.stack([torch.tensor(f, dtype=torch.float32) for f in allFeatures])
+
+            collectedPredictions = []
+            featuresLoader = DataLoader(
+                            TensorDataset(stackedFeatures),
+                            batch_size=64,
+                            shuffle=False
+                        )
+            
+            for (features,) in featuresLoader:
+                extracted = net._sharedFeatures(features)
+                valuePrediction, _ = net._headsFromFeatures(extracted)
+                collectedPredictions.append(valuePrediction)
+
+        collected_values = torch.cat(collectedPredictions, dim=0)
+        collected_values = collected_values.squeeze(-1)
+
+    output = []
+    storedTargets = []
+
+    for pairId in groupDict:
+        rows = groupDict[pairId]
+        start, end = offsets[pairId]
+        slicedValues = collected_values[start:end]
+        assert len(slicedValues) == len(rows), "Assertion failed. Value slice does not match number of rows."
+        lambdaOut = backwardPassLambda(rows, slicedValues, lambdaNum)
+        output.extend((row[0], lambdaOut[row[3]], row[2], row[3], row[4]) for row in rows) # features, label, gameId, plyCount, isPlayerOneTurn
+        storedTargets.extend(row[1] for row in rows)
+
+    outPath = os.path.join(script_dir, f"lambda{lambdaNum}.pt")
+    if not os.path.isfile(VPath):
+        torch.save({
+                    "version": 1,
+                    "V": collected_values,
+                    "numRows": len(collected_values),
+                }, 
+                VPath,
+            )
+        
+    torch.save(
+            {
+                "version": 1,
+                "lambda": lambdaNum,
+                "lambdaLabels": output,
+                "storedTargets": storedTargets,
+            },
+            outPath,
+        )
+
+    return output, storedTargets
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
@@ -949,7 +1251,12 @@ if __name__ == "__main__":
     parser.add_argument("--collect-priors", action="store_true")
     parser.add_argument("--offline", action="store_true", help="train model on replay buffer without self-play")
     parser.add_argument("--holdout", action="store_true", help="generate holdout data")
+    parser.add_argument("--holdoutPath", default=None)
     parser.add_argument("--no-train", action="store_true", help="toggle train in collection")
+    parser.add_argument("--augment", action="store_true", help="augment data by creating rotated or flipped duplicates")
+    parser.add_argument("--collect-policy", action="store_true", help="collect policy data")
+    parser.add_argument("--train-policy", action="store_true", help="only train policy head")
+    parser.add_argument("--lambdaReturn", type=float, default=None)
     args = parser.parse_args()
 
     if args.evaluate_heuristic:
@@ -961,12 +1268,20 @@ if __name__ == "__main__":
         raise SystemExit(0)
 
     if args.holdout:
-        defaultGames = 150 if args.games == 60 else args.games
+        defaultGames = 400 if args.games == 60 else args.games
+        defaultHoldout = True
+        if args.holdoutPath:
+            option = input(f"Are you sure you want to save holdout data to this path: {args.holdoutPath}? Y/N ")
+            if option == "N":
+                print("Exiting program...")
+                raise SystemExit(0)
+            defaultHoldout = False
+        
         genHoldout(
             games=defaultGames,
             workers=args.workers,
-            iterations=int(args.iterations),
-            holdoutPath=NN_HOLDOUT_PATH
+            iterations=args.iterations,
+            holdoutPath=NN_HOLDOUT_PATH if defaultHoldout else args.holdoutPath
         )
         raise SystemExit(0)
     
@@ -980,36 +1295,72 @@ if __name__ == "__main__":
         raise SystemExit(0)
 
     if args.collect_priors:
+        print("Running...")
+        print("Mode: Collect Priors")
         collectPriors(
             games=args.games,
             workers=args.workers, 
             path=PRIORS_PATH, 
             model_path=os.path.abspath(args.model), 
-            iterations=args.iterations)
+            iterations=args.iterations,
+            policyToggle=True)
         raise SystemExit(0)
 
     if args.offline:
-        net = nt.Network() 
-        net.loadModel(INITIAL_WEIGHTS_PATH)
-    
-        replayBuffer, policyReplayBuffer = loadReplayBuffers()
-        saveReplayBuffers(replayBuffer, policyReplayBuffer)
+        print("Running...")
+        print("Mode: Offline")
+        if args.lambdaReturn is not None:
+            print(f"Lambda: {args.lambdaReturn}")
 
-        if not replayBuffer:
-            raise RuntimeError(
-                f"No value positions found in replay buffer: {BUFFER_PATH}"
-            )
-        trainingBatch = random.sample(replayBuffer, len(replayBuffer))
-        for _, target in trainingBatch:
-                if target not in (-1, 0, 1):
-                    raise ValueError("Game with indeterminate state found in training batch")
+        option = input(f"Are you sure you want to use the initial weights from this path: {INITIAL_WEIGHTS_PATH}? Y/N ")
+        if option == "N":
+            print("Exiting program...")
+            raise SystemExit(0)
+        
+        net = Network.specificBuild(INITIAL_WEIGHTS_PATH)
+        compressed = []
+
+        replayBuffer, policyReplayBuffer = loadReplayBuffers()
+
+        if args.augment:
+            print("AUGMENTATION: ON")
+        if args.lambdaReturn is not None:
+            if args.train_policy:
+                raise RuntimeError("Cannot use lambda and train only policy")
+            fileName = os.path.join(script_dir, f"lambda{args.lambdaReturn}.pt")
+            lambdaDict = torch.load(fileName, weights_only=False)
+            if lambdaDict["version"] != 1:
+                raise RuntimeError("Lambda version mismatch")
+            elif lambdaDict["lambda"] != args.lambdaReturn:
+                raise RuntimeError("Lambda mismatch")
+
+            for features, label, _, _, _ in lambdaDict["lambdaLabels"]:
+                if not (-1 <= label <= 1):
+                    raise ValueError("Game with indeterminate state found")
+
+                compressed.append((features, label))
+                
+
+        else:
+            if not replayBuffer:
+                raise RuntimeError(
+                    f"No value positions found in replay buffer: {BUFFER_PATH}"
+                )
+            trainingBatch = random.sample(replayBuffer, SAMPLE_TRAIN_SIZE)
+            
+            for features, target, _, _, _ in trainingBatch:
+                    if target not in (-1, 0, 1):
+                        raise ValueError("Game with indeterminate state found in training batch")
+
+                    compressed.append((features, target))
+                    
         if not os.path.isfile(NN_HOLDOUT_PATH):
             raise FileNotFoundError(
                 f"NN holdout data is required for validation. Expected it at: {NN_HOLDOUT_PATH}"
             )
         heldoutData = torch.load(NN_HOLDOUT_PATH, weights_only=False)
         validationData, overlapCount, duplicateCount = unseenHoldoutData(
-            replayBuffer,
+            [(f, t) for f, t, *_ in replayBuffer],
             heldoutData
         )
         if not validationData:
@@ -1019,31 +1370,89 @@ if __name__ == "__main__":
         for _, target in validationData:
             if target not in (-1, 0, 1):
                 raise ValueError("Game with indeterminate state found in validation data")
-        print(f"Randomly sampled {len(trainingBatch)} current-player-relative training positions.")
+        if args.lambdaReturn is None:
+            print(f"Randomly sampled {len(compressed)} current-player-relative training positions")
+        else:
+            print(f"Lambda return gave {len(compressed)} current-player-relative training positions")
         print(f"Validation set: {len(validationData)} unseen positions "
-                f"({overlapCount} replay overlaps and {duplicateCount} duplicates excluded)."
+                f"({overlapCount} replay overlaps and {duplicateCount} duplicates excluded)"
         )
+        
+        if policyReplayBuffer and args.lambdaReturn is None:
+            policyIds = set(gameId for _, _, gameId in policyReplayBuffer)
+            policyData = []
+            policyValidationData = []
+            for features, distribution, gameId in policyReplayBuffer:
+                sample = (features, distribution)
+                hashNum = zlib.crc32(str(gameId).encode())
+                if hashNum % 10 == 0:
+                    policyValidationData.append(sample)
+                else:
+                    policyData.append(sample)
+                
+            if not policyData or not policyValidationData:
+                 raise RuntimeError("Cannot train model without policy data")
+            
+            assert len(policyData) + len(policyValidationData) == len(policyReplayBuffer), "Mismatch in data size"
 
-        net.trainModel(
-            trainingBatch,
-            6,
-            64,
-            save_path=WEIGHTS_PATH,
-            validation_data=validationData,
-            policy_data=None,
-            policy_validation_data=None,
-            checkpoint_dir=CHECKPOINT_DIR,
-            restore_best=True,
-            train_trunk=True,
-            stopEarly=True
-        )
+            print(f"Policy training/validation moves: {len(policyData)}/{len(policyValidationData)} from {len(policyIds)} games (split by game)")
+
+        # policyData, policyValidationData, validationWithIds = buildScores(policyBuffer=policyReplayBuffer)
+        # print(f"Policy data: {len(policyData)}")
+        # print(f"Policy validation data: {len(policyValidationData)}")
+        if not args.train_policy:
+            # Stage 1
+            net.trainModel(
+                compressed,
+                30,
+                64,
+                save_path=WEIGHTS_PATH,
+                validation_data=validationData,
+                policy_data=None,
+                policy_validation_data=None,
+                checkpoint_dir=CHECKPOINT_DIR,
+                lr=3e-5,
+                restore_best=True,
+                train_trunk=True,
+                stopEarly=True,
+                augment=args.augment
+            )
+        else:
+            print("ISOLATING POLICY TRAINING")
+        # Stage 2
+        if policyReplayBuffer and args.lambdaReturn is None:
+            net.trainPolicyHead(
+                savePath=WEIGHTS_PATH,
+                policyData=policyData,
+                policyValidationData=policyValidationData,
+                epochs=60
+            )
+
         exportOnnx(net, filename=NEW_MODEL_PATH)
+        runDiagnostic(modelPath=NEW_MODEL_PATH, zeroDenormals=True, newPath=NEW_MODEL_PATH)
 
         raise SystemExit(0)
     
     if args.collect:
-        net = nt.Network() 
-        net.loadModel(INITIAL_WEIGHTS_PATH)
+        print("Running...")
+        print("Mode: Collect")
+        option = input(f"Are you sure you want to use these weights: {INITIAL_WEIGHTS_PATH}? Y/N ")
+        if option == "N":
+            print("Exiting program...")
+            raise SystemExit(0)
+        nextOption = input(f"Are you sure you want to use this model: {args.model}? Y/N ")
+        if nextOption == "N":
+            print("Exiting program...")
+            raise SystemExit(0)
+    
+        net = Network.specificBuild(INITIAL_WEIGHTS_PATH)
+
+        if args.augment:
+            print("AUGMENTATION: ON")
+        if args.collect_policy:
+            print("POLICY COLLECTION: ON")
+        else:
+            print("POLICY COLLECTION: OFF")
 
         replayBuffer, policyReplayBuffer = loadReplayBuffers()
 
@@ -1051,10 +1460,13 @@ if __name__ == "__main__":
         workers=args.workers,
         model_path=args.model, 
         iterations=args.iterations,
-        opening_plies=8
+        opening_plies=8,
+        collect_policy_targets=args.collect_policy
         )
 
         replayBuffer.extend(rawData["gameData"])
+        if args.collect_policy and "policy" in rawData:
+            policyReplayBuffer.extend(rawData["policy"])
         saveReplayBuffers(replayBuffer, policyReplayBuffer)
 
         if not replayBuffer:
@@ -1066,7 +1478,7 @@ if __name__ == "__main__":
             print("Skipped training model.")
             raise SystemExit(0)
         
-        trainingBatch = random.sample(replayBuffer, len(replayBuffer))
+        trainingBatch = random.sample(replayBuffer, SAMPLE_TRAIN_SIZE)
         for _, target in trainingBatch:
             if target not in (-1, 0, 1):
                 raise ValueError("Game with indeterminate state found in training batch")
@@ -1091,13 +1503,52 @@ if __name__ == "__main__":
                 f"({overlapCount} replay overlaps and {duplicateCount} duplicates excluded)."
         )
 
+        policyToggle = False
+            
+        if policyReplayBuffer:
+            policyToggle = True
+            policyIds = set(gameId for _, _, gameId in policyReplayBuffer)
+            policyData = []
+            policyValidationData = []
+            for features, distribution, gameId in policyReplayBuffer:
+                sample = (features, distribution)
+                hashNum = zlib.crc32(str(gameId).encode())
+                if hashNum % 10 == 0:
+                    policyValidationData.append(sample)
+                else:
+                    policyData.append(sample)
+                
+            if not policyData or not policyValidationData:
+                raise RuntimeError("Cannot train model without policy data")
+            
+            assert len(policyData) + len(policyValidationData) == len(policyReplayBuffer), "Mismatch in data size"
+
+            print(f"Policy training/validation moves: {len(policyData)}/ {len(policyValidationData)} from {len(policyIds)} games (split by game)")
+
+        # Stage 1
         net.trainModel(
             trainingBatch,
             6,
             64,
+            patience=10,
             save_path=WEIGHTS_PATH,
             validation_data=validationData,
             policy_data=None,
             policy_validation_data=None,
+            checkpoint_dir=CHECKPOINT_DIR,
+            restore_best=True,
+            train_trunk=True,
+            stopEarly=True,
+            augment=args.augment
         )
+
+        # Stage 2
+        if policyReplayBuffer:
+            net.trainPolicyHead(
+                savePath=WEIGHTS_PATH,
+                policyData=policyData,
+                policyValidationData=policyValidationData
+            )
+
         exportOnnx(net, filename=NEW_MODEL_PATH)
+        runDiagnostic(modelPath=NEW_MODEL_PATH, zeroDenormals=True, newPath=NEW_MODEL_PATH)

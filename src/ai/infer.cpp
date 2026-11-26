@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <chrono>
 
 #include "onnxruntime_c_api.h"
 #include "infer.h"
@@ -256,6 +257,22 @@ bool InferenceEngine::load(
     return true;
 }
 
+InferenceEngine::InferenceStats InferenceEngine::stats() {
+    InferenceEngine::InferenceStats engineStats;
+    engineStats.boardCalls = boardCalls;
+    engineStats.totalBoards = totalBoards;
+    engineStats.batchCalls = batchCalls;
+    engineStats.policyCalls = policyCalls;
+    engineStats.totalInferenceTime = totalInferenceTime;
+
+    return engineStats;
+}
+void InferenceEngine::resetStats() {
+    boardCalls.store(0);
+    batchCalls.store(0);
+    policyCalls.store(0);
+    totalInferenceTime.store(0);
+}
 float InferenceEngine::predict(const Board& board) {
     if (!loaded || session == nullptr) {
         throw std::runtime_error("InferenceEngine is not loaded");
@@ -294,10 +311,15 @@ float InferenceEngine::predict(const Board& board) {
     const char* inputNames[] = {"input"};
     const char* outputNames[] = {"value"};
     const OrtValue* inputTensors[] = {input};
+    boardCalls++;
+    totalBoards++;
+    auto start = std::chrono::steady_clock::now();
     status = api->Run(
         session, nullptr, inputNames, inputTensors, 1,
         outputNames, 1, &output);
-
+    auto end = std::chrono::steady_clock::now();
+    auto duration = std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
+    totalInferenceTime += duration;
     api->ReleaseValue(input);
     input = nullptr;
     if (status != nullptr) {
@@ -422,6 +444,9 @@ std::vector<float> InferenceEngine::predictPolicy(const Board& board) {
     const char* inputNames[] = {"input"};
     const char* outputNames[] = {"policy"};
     const OrtValue* inputValues[] = {values.input};
+    policyCalls++;
+    totalBoards++;
+    auto start = std::chrono::steady_clock::now();
     status = api->Run(
         session,
         nullptr,
@@ -431,6 +456,9 @@ std::vector<float> InferenceEngine::predictPolicy(const Board& board) {
         outputNames,
         1,
         &values.output);
+    auto end = std::chrono::steady_clock::now();
+    auto duration = std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
+    totalInferenceTime += duration;
     if (status != nullptr) {
         throw std::runtime_error(
             "Policy inference failed: " + takeOrtError(api, status));
@@ -548,6 +576,9 @@ std::vector<float> InferenceEngine::predictBatch(
     const char* inputNames[] = {"input"};
     const char* outputNames[] = {"value"};
     const OrtValue* inputValues[] = {values.input};
+    batchCalls++;
+    totalBoards += boards.size();
+    auto start = std::chrono::steady_clock::now();
     status = api->Run(
         session,
         nullptr,
@@ -557,6 +588,9 @@ std::vector<float> InferenceEngine::predictBatch(
         outputNames,
         1,
         &values.output);
+    auto end = std::chrono::steady_clock::now();
+    auto duration = std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
+    totalInferenceTime += duration;
     if (status != nullptr) {
         throw std::runtime_error(
             "Run failed: " + takeOrtError(api, status));

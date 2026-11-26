@@ -7,11 +7,14 @@
 #include <stdexcept>
 #include <vector>
 #include <numeric>
+#include <iomanip>
+#include <chrono>
 
 #include "../board.h"
 #include "../move.h"
 #include "infer.h"
 #include "mcts.h"
+#include "../tt.h"
 
 std::size_t policyActionIndex(const Move& move) {
     if (move.row < 0 || move.row >= 12 || move.col < 0 || move.col >= 12) {
@@ -42,8 +45,29 @@ std::size_t policyActionIndex(const Move& move) {
     throw std::logic_error("Unknown move type in policy action map");
 }
 
+void MCTS::recordBoard(const Board& board) {
+    totalBoards++;
+    uint64_t hash = board.getHash();
+    std::string exportedString = board.exportToString();
+    if (auto it = compareMap.find(hash); it != compareMap.end()) {
+        if (it->second.first != exportedString) {
+            std::cerr << "Hash collision detected for hash: " << hash << '\n';
+        } else {
+            repeats++;
+            if (it->second.second == searchId) {
+                withinSearch++;
+            } else {
+                acrossSearch++;
+            }
+        }
+    } else {
+        compareMap[hash] = {exportedString, searchId};
+    }
+}
+
 double MCTS::evaluate(Board& board) {
     if (evaluator != nullptr) {
+        recordBoard(board);
         return evaluator->predict(board);
     }
 
@@ -176,10 +200,12 @@ void MCTS::backpropagate(MCTSNode* node, double result) {
     }
 }
 
-void MCTS::search(MCTSNode* node, Board board, int depth) {
+void MCTS::search(MCTSNode* node, Board board, int depth, int pruneK) {
     if (depth > maxDepth) {
         maxDepth = depth;
     }
+
+    searchId++;
 
     int gameStatus = mover.isGameOver(board);
 
@@ -192,26 +218,64 @@ void MCTS::search(MCTSNode* node, Board board, int depth) {
     if (!node->slotsBuilt) {
         std::vector<Move> legalMoves = mover.genMovesSearch(node->board, node->board.isPlayerOne);
         std::vector<double> rawScores;
-
         if (legalMoves.empty()) {
             throw std::runtime_error("Search position has no generated legal moves");
         }
 
+
         if (evaluator != nullptr && evaluator->hasPolicyHead() &&
-            policyPriorsEnabled) {
-            const std::vector<float> policyLogits =
-                evaluator->predictPolicy(node->board);
-            rawScores.reserve(legalMoves.size());
-            for (const Move& move : legalMoves) {
-                rawScores.push_back(0); // temporary
+            pruneK > 0 && node->parent != nullptr && depth >= 2) {
+            if (pruneK < legalMoves.size()) {
+                const std::vector<float> policyLogits =
+                    evaluator->predictPolicy(node->board);
+                if (policyLogits.size() != 552) {
+                    throw std::runtime_error("Policy logits size mismatch");
+                }
+
+                std::vector<float> legalLogits;
+                legalLogits.reserve(legalMoves.size());
+                for (const auto& m : legalMoves) {
+                    legalLogits.push_back(policyLogits[policyActionIndex(m)]);
+                }
+
+                std::vector<float> sortedLogits = legalLogits;
+                std::nth_element(sortedLogits.begin(), sortedLogits.begin() + (pruneK - 1), sortedLogits.end(), std::greater<float>());
+                float thresholdLogit = sortedLogits[pruneK - 1];
+                std::vector<Move> prunedMoves;
+                prunedMoves.reserve(pruneK);
+
+                int greaterCount = 0;
+                for (float logit : legalLogits) {
+                    if (logit > thresholdLogit) {
+                        greaterCount++;
+                    }
+                }
+
+                int tiesAllowed = pruneK - greaterCount;
+                int keptCount = 0;
+                for (size_t i = 0; i < legalMoves.size(); ++i) {
+                    if (legalLogits[i] > thresholdLogit) {
+                        prunedMoves.push_back(legalMoves[i]);
+                        keptCount++;
+                    } else if (legalLogits[i] == thresholdLogit && tiesAllowed != 0) {
+                        prunedMoves.push_back(legalMoves[i]);
+                        keptCount++;
+                        tiesAllowed--;
+                    }
+                }
+
+                legalMoves = std::move(prunedMoves);
             }
-        } else if (evaluator != nullptr) {
+        }
+
+        if (evaluator != nullptr) {
             std::vector<Board> successorBoards;
             successorBoards.reserve(legalMoves.size());
             for (Move move : legalMoves) {
                 Board next = node->board;
                 mover.applyMove(next, move);
                 successorBoards.push_back(next);
+                recordBoard(next);
             }
 
             const std::vector<float> predictions =
@@ -244,13 +308,12 @@ void MCTS::search(MCTSNode* node, Board board, int depth) {
         node->slotsBuilt = true;
     }
 
-
     int bestIdx = -1;
     double bestPUCT = -INFINITY;
     for (int i = 0; i < node->slots.size(); i++) {
         double q = node->slots[i].child ? (node->slots[i].child->score / node->slots[i].child->visits) : 0.0;
         double visits = node->slots[i].child ? node->slots[i].child->visits : 0.0;
-        double u = 1.414 * node->slots[i].prior * sqrt(node->visits) / (1.0 + visits);
+        double u = cPuct * node->slots[i].prior * sqrt(node->visits) / (1.0 + visits);
         double puct = q + u;
 
         if (puct > bestPUCT) {
@@ -276,7 +339,7 @@ void MCTS::search(MCTSNode* node, Board board, int depth) {
         backpropagate(chosen.child, evalScore);
     } else {
         mover.applyMove(board, chosen.move);
-        search(chosen.child, board, depth + 1);
+        search(chosen.child, board, depth + 1, pruneK);
     }
 }
 
@@ -289,12 +352,12 @@ void MCTS::deleteTree(MCTSNode* node) {
     delete node;
 }
 
-Move MCTS::findBestMove(Board board, int iterations) {
+Move MCTS::findBestMove(Board board, int iterations, int pruneK) {
     maxDepth = 0;
     MCTSNode* root = new MCTSNode{board, Move{}, nullptr, {}, 0, 0};
 
     for (int i = 0; i < iterations; ++i) {
-        search(root, board);
+        search(root, board, 0, pruneK);
     }
 
     Move bestMove =  root->slots.empty() ? Move{} : root->slots[0].move;
@@ -314,7 +377,7 @@ Move MCTS::findBestMove(Board board, int iterations) {
     return bestMove;
 }
 
-PolicySearchResult MCTS::findBestMoveWithVisitDistribution(Board board,int iterations, double temperature) {
+PolicySearchResult MCTS::findBestMoveWithVisitDistribution(Board board, int iterations, double temperature, int pruneK) {
     if (!std::isfinite(temperature) || temperature < 0.0) {
         throw std::invalid_argument(
             "MCTS temperature must be finite and non-negative");
@@ -325,7 +388,7 @@ PolicySearchResult MCTS::findBestMoveWithVisitDistribution(Board board,int itera
 
     MCTSNode* root = new MCTSNode{board, Move{}, nullptr, {}, 0, 0};
     if (temperature > 0.0) {
-        search(root, board, 0);
+        search(root, board, 0, pruneK);
         std::vector<double> noises(root->slots.size());
         std::gamma_distribution<double> gammaDist(0.1, 1.0);
         for (double& noise : noises) {
@@ -342,11 +405,11 @@ PolicySearchResult MCTS::findBestMoveWithVisitDistribution(Board board,int itera
             }
         }
         for (int i = 1; i < iterations; ++i) {
-            search(root, board, 0);
+            search(root, board, 0, pruneK);
         }
     } else {
         for (int i = 0; i < iterations; ++i) {
-            search(root, board);
+            search(root, board, 0, pruneK);
         }
     }
 
@@ -412,7 +475,7 @@ PolicySearchResult MCTS::findBestMoveWithVisitDistribution(Board board,int itera
     return result;
 }
 
-Move MCTS::stochasticFindBestMove(Board board, int iterations, double temperature) {
+Move MCTS::stochasticFindBestMove(Board board, int iterations, double temperature, int pruneK) {
     if (temperature == 0.0) {
         return findBestMove(board, iterations);
     }
@@ -423,7 +486,7 @@ Move MCTS::stochasticFindBestMove(Board board, int iterations, double temperatur
 
     MCTSNode* root = new MCTSNode{board, Move{}, nullptr, {}, 0, 0};
 
-    search(root, board, 0);
+    search(root, board, 0, pruneK);
     std::vector<double> noises(root->slots.size());
     std::gamma_distribution<double> gammaDist(0.1, 1.0);
     for (size_t i = 0; i < root->slots.size(); ++i) {
@@ -441,7 +504,7 @@ Move MCTS::stochasticFindBestMove(Board board, int iterations, double temperatur
     }
 
     for (int i = 1; i < iterations; ++i) {
-        search(root, board, 0);
+        search(root, board, 0, pruneK);
     }
 
     double maxVisits = 0.0;
@@ -478,4 +541,12 @@ Move MCTS::stochasticFindBestMove(Board board, int iterations, double temperatur
 Move MCTS::pickMove(Board board, int idx) {
     std::vector<Move> legalMoves = mover.genMoves(board, board.isPlayerOne);
     return legalMoves[idx];
+}
+
+HashStats MCTS::printHashStats() {
+    std::cout << "Boards: " << totalBoards << std::endl;
+    std::cout << "Within: " << withinSearch << std::endl;
+    std::cout << "Across: " << acrossSearch << std::endl;
+    std::cout << "Hit: " << 100 * (static_cast<double>(withinSearch + acrossSearch) / totalBoards) << "%" << std::endl;
+    return {withinSearch, acrossSearch, totalBoards};
 }

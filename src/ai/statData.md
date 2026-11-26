@@ -47,3 +47,60 @@ Epoch 6/6, Avg Training MSE: 0.11714, Validation MSE: 1.49578, Ratio: 1.49643094
 Early stopping after 6 epochs; neither head improved its own validation metric.  
 Restored best value head at epoch 1; validation MSE: 0.99912.  
 
+cTrain: -0.02143  
+cVal: -0.02365  
+oracleMse: 0.99944  
+fairMse: 0.99945  
+distShift: 0.00222  
+-----
+Trainable parameters in trunk: 87,429  
+Seed: 1792304701508461600  
+Augmented data duration: 21.6147s  
+Epoch 1/15, Avg Training MSE: 0.92310, Validation MSE: 0.87776, Ratio: 0.8782515587576777, R^2: 0.12174844124232231  
+Augmented data duration: 22.9854s  
+Epoch 2/15, Avg Training MSE: 0.89130, Validation MSE: 0.87303, Ratio: 0.8735140558640543, R^2: 0.12648594413594572  
+Augmented data duration: 24.5369s  
+Epoch 3/15, Avg Training MSE: 0.88097, Validation MSE: 0.86715, Ratio: 0.8676336563671551, R^2: 0.13236634363284494  
+Augmented data duration: 20.4119s  
+Epoch 4/15, Avg Training MSE: 0.87177, Validation MSE: 0.87202, Ratio: 0.8725015216723563, R^2: 0.12749847832764372  
+Augmented data duration: 22.1782s  
+Epoch 5/15, Avg Training MSE: 0.85174, Validation MSE: 0.91143, Ratio: 0.9119382324953946, R^2: 0.08806176750460537  
+Augmented data duration: 21.6434s  
+Epoch 6/15, Avg Training MSE: 0.81488, Validation MSE: 0.93704, Ratio: 0.9375639039592971, R^2: 0.06243609604070288  
+Augmented data duration: 20.5175s  
+Epoch 7/15, Avg Training MSE: 0.77427, Validation MSE: 0.91518, Ratio: 0.9156877865957562, R^2: 0.08431221340424377  
+Early stopping after 7 epochs; neither head improved its own validation metric.  
+Restored best value head at epoch 3; validation MSE: 0.86715. 
+
+Gen4 vs. self (priorScale 30, 1):
+41-0-9 | 82%
+
+Gen4 vs. heuristic (priorScale 30, 1):
+42-0-10 | 80.7%
+
+Gen5 vs. gen4 (priorScale 30, 30):
+43-0-67 | 39.1%
+
+cTrain: -0.01733  
+cVal: -0.02029  
+oracleMse: 0.99959  
+fairMse: 0.99960  
+distShift: 0.00296  
+-----
+Trainable parameters in trunk: 87,429  
+Seed: 1792455264702646000  
+Augmented data duration: 24.5782s  
+Epoch 1/15, Avg Training MSE: 0.80686, Validation MSE: 0.77452, Ratio: 0.7748296360220496, R^2: 0.22517036397795043  
+Augmented data duration: 24.8293s  
+Epoch 2/15, Avg Training MSE: 0.77708, Validation MSE: 0.77069, Ratio: 0.7710013670836676, R^2: 0.22899863291633238  
+Augmented data duration: 19.9999s   
+Epoch 3/15, Avg Training MSE: 0.76857, Validation MSE: 0.77751, Ratio: 0.7778216461483225, R^2: 0.2221783538516775  
+Augmented data duration: 21.5677s  
+Epoch 4/15, Avg Training MSE: 0.75217, Validation MSE: 0.77874, Ratio: 0.7790536706006299, R^2: 0.2209463293993701  
+Augmented data duration: 28.2862s  
+Epoch 5/15, Avg Training MSE: 0.72562, Validation MSE: 0.78115, Ratio: 0.7814652470033208, R^2: 0.21853475299667924  
+Augmented data duration: 27.1533s  
+Epoch 6/15, Avg Training MSE: 0.70128, Validation MSE: 0.81399, Ratio: 0.814315806625895, R^2: 0.18568419337410502  
+Early stopping after 6 epochs; neither head improved its own validation metric.  
+Restored best value head at epoch 2; validation MSE: 0.77069.  
+

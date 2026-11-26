@@ -9,6 +9,7 @@ class NCP {
         Board start;
         Mover mover;
         MCTS ai;
+        int pruneK = 0;
     public:
         void setEvaluator(InferenceEngine* evaluator) {
             ai.setEvaluator(evaluator);

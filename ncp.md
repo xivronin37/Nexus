@@ -57,5 +57,5 @@ Use the `eval` command to get an evaluation score of the current position.
 
 #### Random:
 Use the `random` command in this format `random <seed>`.
-This will
+The engine will return a random move.
 

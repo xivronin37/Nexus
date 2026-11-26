@@ -23,6 +23,11 @@ struct MatchResults {
     std::size_t playerTwoWinsWithExtraStick = 0;
     std::size_t playerOneWinsWithoutExtraStick = 0;
     std::size_t playerTwoWinsWithoutExtraStick = 0;
+    double timeA = 0;
+    double timeB = 0;
+    int movesA = 0;
+    int movesB = 0;
+    int ply = 0;
     int promotion = 0;
 };
 
@@ -33,11 +38,15 @@ class MatchManager {
         double alpha = 0.05;
         double beta = 0.05;
         std::mutex coutMutex;
+        int withinSearch = 0;
+        int acrossSearch = 0;
+        int totalBoards = 0;
     public:
         MatchResults runGame(InferenceEngine* modelA,
             InferenceEngine* modelB,
             int gameIndex,
-            int iterationsPerMove,
+            int iterationsA,
+            int iterationsB,
             std::size_t maxPlies,
             int maxGames = 1,
             bool alternateStartingPlayer = false,
@@ -45,46 +54,57 @@ class MatchManager {
             bool reverseResourceAdvantage = false,
             bool policyPriorsAEnabled = true,
             bool policyPriorsBEnabled = true,
-            double priorScaleA = 1.0,
-            double priorScaleB = 1.0
+            double priorScaleA = 30.0,
+            double priorScaleB = 30.0,
+            int pruneKA = 0,
+            int pruneKB = 0
         );
         MatchResults run(
             InferenceEngine* modelA,
             InferenceEngine* modelB,
             std::size_t games,
-            int iterationsPerMove,
+            int iterationsA,
+            int iterationsB,
             std::size_t maxPlies,
             bool alternateStartingPlayer = false,
             bool alternateResourceAdvantage = false,
             bool reverseResourceAdvantage = false,
             bool policyPriorsAEnabled = true,
             bool policyPriorsBEnabled = true,
-            double priorScaleA = 1.0,
-            double priorScaleB = 1.0
+            double priorScaleA = 30.0,
+            double priorScaleB = 30.0,
+            int pruneKA = 0,
+            int pruneKB = 0
         );
 
         MatchResults runSPRT(
             InferenceEngine* modelA,
             InferenceEngine* modelB,
             std::size_t maxGames,
-            int iterationsPerMove,
+            int iterationsA,
+            int iterationsB,
             std::size_t maxPlies,
             bool policyPriorsAEnabled = true,
             bool policyPriorsBEnabled = true,
-            double priorScaleA = 1.0,
-            double priorScaleB = 1.0
+            double priorScaleA = 30.0,
+            double priorScaleB = 30.0,
+            int pruneKA = 0,
+            int pruneKB = 0
         );
 
         MatchResults runSPRTParallel(
             InferenceEngine* modelA,
             InferenceEngine* modelB,
             std::size_t maxGames,
-            int iterationsPerMove,
+            int iterationsA,
+            int iterationsB,
             std::size_t maxPlies,
             bool policyPriorsAEnabled = true,
             bool policyPriorsBEnabled = true,
-            double priorScaleA = 1.0,
-            double priorScaleB = 1.0
+            double priorScaleA = 30.0,
+            double priorScaleB = 30.0,
+            int pruneKA = 0,
+            int pruneKB = 0
             );
     
 };

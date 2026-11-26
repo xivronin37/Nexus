@@ -2,9 +2,32 @@
 #include <iostream>
 #include <deque>
 #include <algorithm>
+#include <chrono>
 
 #include "board.h"
 #include "move.h"
+
+std::string Mover::moveToString(const Move& move) {
+    std::string out = "";
+    if (move.type == MoveType::Stone) {
+        out += "stone ";
+        out += std::string(1, static_cast<char>('a' + move.col)) + std::to_string(move.row + 1);
+    } else if (move.type == MoveType::Stick) {
+        out += "stick ";
+        out += std::string(1, static_cast<char>('a' + move.col)) + std::to_string(move.row + 1);
+        out += " ";
+        if (move.orientH) {
+            out += std::string(1, static_cast<char>('a' + move.col + 1)) + std::to_string(move.row + 1);
+        } else {
+            out += std::string(1, static_cast<char>('a' + move.col)) + std::to_string(move.row + 2);
+        }
+    } else if (move.type == MoveType::Flip) {
+        out += "flip ";
+        out += std::string(1, static_cast<char>('a' + move.col)) + std::to_string(move.row + 1);
+    }
+    out += " " + std::to_string(move.stoneChoices);
+    return out;
+}
 
 void Mover::removeStone(Board& board, int row, int col) {
     int idx = stoneIndex(row, col);
@@ -337,6 +360,65 @@ uint64_t Mover::perft(const Board& board, int depth, bool isPlayerOne) {
     }
 
     return size;
+}
+
+void Mover::perftDivide(const Board& board, int depth, bool isPlayerOne) {
+    if (depth <= 0) {
+        std::cout << "Total nodes: 1\n";
+        return;
+    }
+
+    std::cout << "Depth " << depth << std::endl;
+
+    uint64_t totalNodes = 0ULL;
+    std::vector<Move> gen = genMoves(board, isPlayerOne);
+    std::vector<std::pair<Move, uint64_t>> results;
+    results.reserve(gen.size());
+
+    auto startTime = std::chrono::high_resolution_clock::now();
+
+    for (auto& move : gen) {
+        Board next = board;
+        applyMove(next, move);
+
+        uint64_t nodesForMove = perft(next, depth - 1, !isPlayerOne);
+        results.push_back({move, nodesForMove});
+        totalNodes += nodesForMove;
+    }
+
+    auto stopTime = std::chrono::high_resolution_clock::now();
+
+    std::sort(results.begin(), results.end(), [this](const auto& a, const auto& b) {
+        // Primary sort: MoveType integer order (Stone < Stick < Flip)
+        if (a.first.type != b.first.type) {
+            return a.first.type < b.first.type; 
+        }
+        // Secondary sort: Tie-break string layouts alphabetically 
+        if (a.first.col != b.first.col) {
+            return a.first.col < b.first.col;
+        }
+        
+        // 3. Tertiary sort: Compare rows numerically (1 < 2 < 3 ... < 12)
+        if (a.first.row != b.first.row) {
+            return a.first.row < b.first.row;
+        }
+
+        // 4. Quaternary sort: Final fallback to tie-break orientations or choice variables
+        return moveToString(a.first) < moveToString(b.first);
+    });
+
+    for (const auto& [move, count] : results) {
+        std::cout << moveToString(move) << ": " << count << "\n";
+    }
+    auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(stopTime - startTime).count();
+
+    std::cout << "----------------------------------------" << std::endl;
+    std::cout << "Total nodes: " << totalNodes << std::endl;
+    std::cout << "Time Taken  : " << duration << " ms" << std::endl;
+    if (duration > 0) {
+        std::cout << "NPS Speed   : " << (totalNodes / (duration / 1000.0)) << " nodes/sec" << std::endl;
+    }
+    std::cout << "----------------------------------------" << std::endl;
 }
 
 int Mover::completeConnection(const Board&board, const Move& move) {

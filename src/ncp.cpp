@@ -4,6 +4,7 @@
 #include <sstream>
 #include <chrono>
 #include <map>
+#include <algorithm>
 
 #include "ncp.h"
 #include "ai/infer.h"
@@ -23,7 +24,7 @@ void NCP::runNCP() {
             std::cout << "ncpok" << "\n" << std::flush;
         } else if (command == "go") {
             int iterations = 1000; // default
-            double temperature = 1.0; // default
+            double temperature = 0.0; // default
             bool isStochastic = false;
             bool includeVisitDistribution = false;
             std::string token;
@@ -52,12 +53,12 @@ void NCP::runNCP() {
 
             if (includeVisitDistribution) {
                 searchResult = ai.findBestMoveWithVisitDistribution(
-                    start, iterations, isStochastic ? temperature : 1.0);
+                    start, iterations, isStochastic ? temperature : 0.0);
                 move = searchResult.move;
             } else if (isStochastic) {
                 move = ai.stochasticFindBestMove(start, iterations, temperature);
             } else {
-                move = ai.findBestMove(start, iterations);
+                move = ai.findBestMove(start, iterations, pruneK > 0 ? pruneK : 0);
             }
 
             mover.applyMove(start, move);
@@ -89,6 +90,17 @@ void NCP::runNCP() {
                 }
                 std::cout << "\n" << std::flush;
             }
+
+            // for (auto& pruneHits : ai.prunedByDepth) {
+            //     std::size_t depth = &pruneHits - &ai.prunedByDepth[0];
+            //     std::cout << "Depth: " << depth << " | Prune Hits: " << pruneHits << "\n";
+            // }
+            // for (auto& expandHits : ai.expandedByDepth) {
+            //     std::size_t depth = &expandHits - &ai.expandedByDepth[0];
+            //     std::cout << "Depth: " << depth << " | Expansion Hits: " << expandHits << "\n";
+            // }
+            // std::fill(ai.prunedByDepth.begin(), ai.prunedByDepth.end(), 0);
+            // std::fill(ai.expandedByDepth.begin(), ai.expandedByDepth.end(), 0);
 
         } else if (command == "halt") {
             // engine not implemented yet
@@ -173,34 +185,9 @@ void NCP::runNCP() {
                 }
             } 
         } else if (command == "export") {
-            std::string stones = start.stoneSet.to_string();
-            std::string stoneOwner = start.stoneOwner.to_string();
-            std::string hSticks = start.hStickSet.to_string();
-            std::string hStickOwner = start.hStickOwner.to_string();
-            std::string vSticks = start.vStickSet.to_string();
-            std::string vStickOwner = start.vStickOwner.to_string();
-            std::cout << stones << ' '
-                      << stoneOwner << ' '
-                      << hSticks << ' '
-                      << hStickOwner << ' '
-                      << vSticks << ' '
-                      << vStickOwner << ' '
-                      << (start.isPlayerOne ? 1 : 0) << ' '
-                      << start.stonesOne << ' '
-                      << start.sticksOne << ' '
-                      << start.ptsOne << ' '
-                      << start.stonesTwo << ' '
-                      << start.sticksTwo << ' '
-                      << start.ptsTwo;
-            for (std::size_t i = 0; i < 6; ++i) {
-                const int flippedIndex =
-                    i < start.recentlyFlipped.size()
-                        ? start.recentlyFlipped[i]
-                        : -1;
-                std::cout << ' ' << flippedIndex;
-            }
-            std::cout << '\n' << std::flush;
+            std::cout << start.exportToString() << '\n' << std::flush;
             // warning: reversed bit mapping, so 143 would map to 0 index here.
+            // hash and export must be edited together to prevent asynchronous mismatches
         } else if (command == "status") {
             std::cout << mover.isGameOver(start) << std::endl;
         } else if (command == "eval") {
@@ -291,6 +278,50 @@ void NCP::runNCP() {
             } else {
                 std::cout << "No seed provided." << std::endl;
             }
+        } else if (command == "perft"){
+            std::string token;
+            if (ss >> token) {
+                try {
+                    int depth = std::stoi(token);
+                    mover.perftDivide(start, depth, start.isPlayerOne);
+                } catch (...) {
+                    std::cout << "Error: Invalid depth value." << std::endl;
+                }
+            } else {
+                std::cout << "Unspecified depth. Running depth 1..." << std::endl;
+                mover.perftDivide(start, 1, start.isPlayerOne);
+            }
+        } else if (command == "debug") {
+            std::string token;
+            if (ss >> token && token == "correction") {
+                std::vector<Move> legalMoves = mover.genMoves(start, start.isPlayerOne);
+                if (legalMoves.size() == 0) {
+                    std::cout << "Error: Generated zero legal moves" << std::endl;
+                }
+                const std::vector<float> policyLogits = ai.evaluator->predictPolicy(start);
+                std::string output = "";
+                for (int i = 0; i < legalMoves.size(); i++) {
+                    std::size_t idx = policyActionIndex(legalMoves[i]);
+                    output += std::to_string(idx) + ":" + std::to_string(policyLogits[idx]) + " ";
+                }
+                std::cout << output << std::endl;
+            }
+        } else if (command == "pruneK") {
+            std::string token;
+            if (ss >> token) {
+                try {
+                    int k = std::stoi(token);
+                    if (k > 0) {
+                        pruneK = k;
+                        std::cout << "setprune " << k << std::endl;
+                    } else {
+                        std::cout << "Invalid pruneK: " << k << std::endl;
+                    }
+                } catch (...) {
+                    std::cout << "Unexpected error has occured during string-to-int conversion" << std::endl;
+                }
+            }
         }
+    
     }
 }

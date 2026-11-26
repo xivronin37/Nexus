@@ -12,6 +12,7 @@
 #include <exception>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "board.h"
 #include "move.h"
@@ -36,6 +37,8 @@ struct GameState {
     bool stickMode = false;
     int winner = 0;
     double thinkTime = 0.0;
+    int ply = 0;
+    std::vector<std::pair<Move, int>> gameHistory;
 };
 
 int main(int argc, char* argv[]) {
@@ -96,6 +99,7 @@ int main(int argc, char* argv[]) {
     bool stoneMode = true;
     bool stickMode = false;
     static bool endSoundPlayed = false;
+    bool gameHistoryPrinted = false;
 
     GameState game;
 
@@ -212,9 +216,10 @@ int main(int argc, char* argv[]) {
                     if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !moveApplied) {
                         Move move{game.board.isPlayerOne, hoveredRow, hoveredCol, false, MoveType::Flip};
                         if (mover.isLegal(game.board, move)) {
-                            std::cout << "Before: owner=" << game.board.stoneOwner.test(idx) << "\n";
                             mover.applyMove(game.board, move);
-                            std::cout << "After: owner=" << game.board.stoneOwner.test(idx) << "\n";
+                            game.ply++;
+                            std::pair<Move, int> usMove = {move, game.ply};
+                            game.gameHistory.push_back(usMove);
                             game.us = false;
                             game.aiMoved = false;
                             ma_engine_play_sound(&engine, "assets/StoneFlip.wav", NULL);
@@ -243,6 +248,9 @@ int main(int argc, char* argv[]) {
                             move.stoneChoices = 0;
                             if (mover.isLegal(game.board, move)) {
                                 mover.applyMove(game.board, move);
+                                game.ply++;
+                                std::pair<Move, int> usMove = {move, game.ply};
+                                game.gameHistory.push_back(usMove);
                                 game.us = false;
                                 game.aiMoved = false;
                                 ma_engine_play_sound(&engine, "assets/PlaceStone.wav", NULL);
@@ -301,6 +309,9 @@ int main(int argc, char* argv[]) {
                                     move.stoneChoices = 0;
                                     if (mover.isLegal(game.board, move)) {
                                         mover.applyMove(game.board, move);
+                                        game.ply++;
+                                        std::pair<Move, int> usMove = {move, game.ply};
+                                        game.gameHistory.push_back(usMove);
                                         game.us = false;
                                         game.aiMoved = false;
                                         ma_engine_play_sound(&engine, "assets/PlaceStick.wav", NULL);
@@ -332,6 +343,9 @@ int main(int argc, char* argv[]) {
                                     move.stoneChoices = 0;
                                     if (mover.isLegal(game.board, move)) {
                                         mover.applyMove(game.board, move);
+                                        game.ply++;
+                                        std::pair<Move, int> usMove = {move, game.ply};
+                                        game.gameHistory.push_back(usMove);
                                         game.us = false;
                                         game.aiMoved = false;
                                         ma_engine_play_sound(&engine, "assets/PlaceStick.wav", NULL);
@@ -359,6 +373,9 @@ int main(int argc, char* argv[]) {
             auto end = std::chrono::high_resolution_clock::now();
             game.thinkTime = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
             mover.applyMove(game.board, bestMove);
+            game.ply++;
+            std::pair<Move, int> aiMove = {bestMove, game.ply};
+            game.gameHistory.push_back(aiMove);
             if (bestMove.type == MoveType::Stone) {
                 ma_engine_play_sound(&engine, "assets/PlaceStone.wav", NULL);
             } else if (bestMove.type == MoveType::Stick) {
@@ -391,9 +408,23 @@ int main(int argc, char* argv[]) {
                 ma_engine_play_sound(&engine, "assets/Defeat.wav", NULL);
                 endSoundPlayed = true;
             }
+            if (!gameHistoryPrinted) {
+                for (auto& [move, ply] : game.gameHistory) {
+                    if (ply % 2 != 0) {
+                        int moveNumber = (ply / 2) + 1;
+                        std::cout << moveNumber << ". " << mover.moveToString(move) << " ";
+                    } 
+                    else {
+                        std::cout << mover.moveToString(move) << std::endl;
+                    }
+                }
+                gameHistoryPrinted = true;
+            }
+
             if (ImGui::Button("Restart")) {
                 game = GameState{};
                 endSoundPlayed = false;
+                gameHistoryPrinted = false;
             }
             ImGui::End();
         }
@@ -414,6 +445,9 @@ int main(int argc, char* argv[]) {
                 game.pendingMove.stoneChoices = game.bonusSliderValue;
                 if (mover.isLegal(game.board, game.pendingMove)) {
                     mover.applyMove(game.board, game.pendingMove);
+                    game.ply++;
+                    std::pair<Move, int> usMove = {game.pendingMove, game.ply};
+                    game.gameHistory.push_back(usMove);
                     ma_engine_play_sound(&engine, "assets/Bonus.wav", NULL);
                     game.awaitingBonus = false;
                     game.bonusSliderValue = 0;

@@ -1,7 +1,8 @@
 #pragma once
 
-#include "board.h"
+#include <string>
 
+#include "board.h"
 enum class MoveType {
     Stone, Stick, Flip
 };
@@ -37,4 +38,6 @@ class Mover {
         std::vector<int> stoneNeighbors(const Board& board, int row, int col) const;
         int isGameOver(const Board& board);
         void removeStone(Board& board, int row, int col);
+        std::string moveToString(const Move& move);
+        void perftDivide(const Board& board, int depth, bool isPlayerOne);
 };

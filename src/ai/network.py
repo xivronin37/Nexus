@@ -3,12 +3,19 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch.optim as optim
 from torch.utils.data import DataLoader, TensorDataset
+import numpy as np
 import os
 from tools import constantPredictor, evalModelPerformance
+import copy
+import random
+import time
+
+POLICY_K = 30
+
 
 
 class Network(nn.Module):
-    def __init__(self, hidden_size=128, numActions=552):
+    def __init__(self, hidden_size=128, valSize=128, numActions=552):
         super().__init__()
 
         self.input = nn.Conv2d(14, 32, kernel_size=3, padding=1)
@@ -16,13 +23,12 @@ class Network(nn.Module):
         self.l2 = nn.Conv2d(32, 4, kernel_size=1)
 
         # value head
-        self.l3 = nn.Linear(576, hidden_size)
-        self.l4 = nn.Linear(hidden_size, 1)
+        self.l3 = nn.Linear(576, valSize)
+        self.l4 = nn.Linear(valSize, 1)
 
         # policy head
         self.p1 = nn.Linear(576, hidden_size)
         self.p2 = nn.Linear(hidden_size, numActions)
-
 
     def forward(self, x):
         features = self._sharedFeatures(x)
@@ -50,14 +56,19 @@ class Network(nn.Module):
                 count += results.numel()
         return squaredError / count
 
-    def _validationPolicyMetrics(self, loader):
+    def _validationPolicyMetrics(self, loader, cached=False):
         self.eval()
         lossTotal = 0.0
         count = 0
         correct = 0
+        correctTopFive = 0
+        correctTopTwenty = 0
         with torch.no_grad():
             for inputs, targets, legalMask in loader:
-                _, logits = self.forward(inputs)
+                if cached:
+                    _, logits = self._headsFromFeatures(inputs)
+                else:
+                    _, logits = self.forward(inputs)
                 maskedLogits = logits.masked_fill(
                     ~legalMask,
                     torch.finfo(logits.dtype).min,
@@ -70,8 +81,60 @@ class Network(nn.Module):
                 correct += (
                     maskedLogits.argmax(dim=1) == targets.argmax(dim=1)
                 ).sum().item()
-        return lossTotal / count, correct / count
+                topFive = maskedLogits.topk(5, dim=1).indices
+                trueIndices = targets.argmax(dim=1).unsqueeze(1)
+                topFiveMask = (topFive == trueIndices).any(dim=1)
+                correctTopFive += topFiveMask.sum().item()
+                topTwenty = maskedLogits.topk(20, dim=1).indices
+                topTwentyMask = (topTwenty == trueIndices).any(dim=1)
+                correctTopTwenty += topTwentyMask.sum().item()
+                
+        return lossTotal / count, correct / count, correctTopFive / count, correctTopTwenty / count
 
+    def _validationPolicyMetricsScores(self, loader, cached=False):
+        self.eval()
+        lossTotal = 0.0
+        count = 0
+        correct = 0
+        correctTopFive = 0
+        correctTopTwenty = 0
+        with torch.no_grad():
+            for inputs, targets, legalMask, scores in loader:
+                if cached:
+                    _, logits = self._headsFromFeatures(inputs)
+                else:
+                    _, logits = self.forward(inputs)
+
+                logits = logits + POLICY_K * scores
+                maskedLogits = logits.masked_fill(
+                    ~legalMask,
+                    torch.finfo(logits.dtype).min,
+                )
+                logProbabilities = F.log_softmax(maskedLogits, dim=1)
+                lossTotal += -(
+                    targets * logProbabilities
+                ).sum().item()
+                count += targets.shape[0]
+                correct += (
+                    maskedLogits.argmax(dim=1) == targets.argmax(dim=1)
+                ).sum().item()
+                topFive = maskedLogits.topk(5, dim=1).indices
+                trueIndices = targets.argmax(dim=1).unsqueeze(1)
+                topFiveMask = (topFive == trueIndices).any(dim=1)
+                correctTopFive += topFiveMask.sum().item()
+                topTwenty = maskedLogits.topk(20, dim=1).indices
+                topTwentyMask = (topTwenty == trueIndices).any(dim=1)
+                correctTopTwenty += topTwentyMask.sum().item()
+            
+        return lossTotal / count, correct / count, correctTopFive / count, correctTopTwenty / count
+        
+    def _policyHeadState(self):
+        return {
+            name: parameter.detach().clone()
+            for name, parameter in self.state_dict().items()
+            if name.startswith(("p1.", "p2."))
+        }
+    
     def trainModel(
         self,
         data,
@@ -79,7 +142,8 @@ class Network(nn.Module):
         batchSize=64,
         save_path="arcturusv2_weights.pt",
         validation_data=None,
-        patience=5,
+        patience=4,
+        lr=0.001,
         weight_decay=1e-4,
         policy_data=None,
         policy_validation_data=None,
@@ -87,8 +151,10 @@ class Network(nn.Module):
         checkpoint_dir=None,
         restore_best=True,
         train_trunk=True,
-        stopEarly=True
+        stopEarly=True,
+        augment=False
     ):
+        """Stage 1."""
         if patience < 1:
             raise ValueError("patience must be at least 1")
         if weight_decay < 0:
@@ -110,11 +176,12 @@ class Network(nn.Module):
                 print("Checkpoints cleared.")
 
         print(f"Training network for {epochs} epochs with batch size {batchSize}...")
-        rawInputs = torch.tensor([sample[0] for sample in data], dtype=torch.float32)
         rawResults = torch.tensor([sample[1] for sample in data], dtype=torch.float32).unsqueeze(1)
+        if not augment:
+            rawInputs = torch.tensor([sample[0] for sample in data], dtype=torch.float32)
+            dataset = TensorDataset(rawInputs, rawResults)
+            dataLoader = DataLoader(dataset, batch_size=batchSize, shuffle=True)
 
-        dataset = TensorDataset(rawInputs, rawResults)
-        dataLoader = DataLoader(dataset, batch_size=batchSize, shuffle=True)
         validationLoader = None
         if validation_data:
             validationInputs = torch.tensor(
@@ -132,25 +199,20 @@ class Network(nn.Module):
             )
 
         if validationLoader is not None:
-            trainTargets = []
             valTargets = []
-            for _, results in dataLoader:
-                trainTargets.append(results.detach().cpu())
             for _, results in validationLoader:
                 valTargets.append(results.detach().cpu())
-            flatTrainTargets = torch.cat(trainTargets).reshape(-1)
+            flatTrainTargets = rawResults.detach().cpu().reshape(-1)
             flatValTargets = torch.cat(valTargets).reshape(-1)
 
             constantData = constantPredictor(flatTrainTargets, flatValTargets)
             print("="*30)
-            print(f"cTrain: {constantData["cTrain"]:.5f}")
-            print(f"cVal: {constantData["cVal"]:.5f}")
-            print(f"oracleMse: {constantData["oracleMse"]:.5f}")
-            print(f"fairMse: {constantData["fairMse"]:.5f}")
-            print(f"distShift: {constantData["distShift"]:.5f}")
+            print(f"cTrain: {constantData['cTrain']:.5f}")
+            print(f"cVal: {constantData['cVal']:.5f}")
+            print(f"oracleMse: {constantData['oracleMse']:.5f}")
+            print(f"fairMse: {constantData['fairMse']:.5f}")
+            print(f"distShift: {constantData['distShift']:.5f}")
             print("="*30)
-
-
 
         policyLoader = None
         if policy_data:
@@ -183,7 +245,7 @@ class Network(nn.Module):
         param_groups = [
             {
                 "params": list(self.l3.parameters()) + list(self.l4.parameters()),
-                "lr": 0.001, # Value learning rate
+                "lr": lr, # Value learning rate
                 "weight_decay": weight_decay
             }
         ]
@@ -247,13 +309,6 @@ class Network(nn.Module):
                 if name.startswith(("l3.", "l4."))
             }
 
-        def policyHeadState():
-            return {
-                name: parameter.detach().clone()
-                for name, parameter in self.state_dict().items()
-                if name.startswith(("p1.", "p2."))
-            }
-
         bestValueMse = (
             self._validationValueMse(validationLoader)
             if validationLoader is not None
@@ -267,16 +322,34 @@ class Network(nn.Module):
             if policyValidationLoader is not None
             else float("inf")
         )
-        bestPolicyState = policyHeadState()
+        bestPolicyState = self._policyHeadState()
         epochsWithoutValueImprovement = 0
         epochsWithoutPolicyImprovement = 0
         bestEpoch = 0
         self.train()
 
+        if augment:
+            currentTime = time.time_ns()
+            rng = random.Random(currentTime)
+            print(f"Seed: {currentTime}")
+
+        validationMse = self._validationValueMse(validationLoader)
+        print(f"Initial Validation MSE: {validationMse:.5f}")
         for epoch in range(epochs):
             runningValueLoss = 0.0
             runningPolicyLoss = 0.0
             policyUpdateCount = 0
+
+            if augment:
+                start = time.time()
+                augmented = [createDuplicate(sample[0], rng.randrange(8)) for sample in data]
+                rawNp = np.array(augmented, dtype=np.float32)
+                rawInputs = torch.from_numpy(rawNp)
+                dataset = TensorDataset(rawInputs, rawResults)
+                dataLoader = DataLoader(dataset, batch_size=batchSize, shuffle=True)
+                end = time.time()
+                print(f"Augmented data duration: {end - start:.4f}s")
+
             for inputs, results in dataLoader:
                 valueOptimizer.zero_grad()
                 if train_trunk:
@@ -320,18 +393,19 @@ class Network(nn.Module):
             if validationLoader is not None:
                 validationMse = self._validationValueMse(validationLoader)
                 epoch_message += f", Validation MSE: {validationMse:.5f}"
-                fairMse = constantData["fairMse"]
+                fairMse = constantData['fairMse']
                 evalDict = evalModelPerformance(validationMse, fairMse)
-                epoch_message += f", Ratio: {evalDict["ratio"]}, R^2: {evalDict["fractionalImprovement"]}"
+                epoch_message += f", Ratio: {evalDict['ratio']:.5f}, R^2: {evalDict['fractionalImprovement']:.5f}"
 
             validationPolicyLoss = None
             if policyValidationLoader is not None:
-                validationPolicyLoss, policyAccuracy = (
+                validationPolicyLoss, policyAccuracy, topFiveAccuracy = (
                     self._validationPolicyMetrics(policyValidationLoader)
                 )
                 epoch_message += (
                     f", Validation Policy Loss: {validationPolicyLoss:.5f}, "
                     f"Policy Top-1: {policyAccuracy:.3%}"
+                    f"Policy Top-5: {topFiveAccuracy:.3%}"
                 )
 
             if validationMse is not None:
@@ -348,7 +422,7 @@ class Network(nn.Module):
                 policyScheduler.step(validationPolicyLoss)
                 if validationPolicyLoss < bestPolicyLoss:
                     bestPolicyLoss = validationPolicyLoss
-                    bestPolicyState = policyHeadState()
+                    bestPolicyState = self._policyHeadState()
                     policyUpdated = True
                     epochsWithoutPolicyImprovement = 0
                 else:
@@ -455,6 +529,358 @@ class Network(nn.Module):
             )
         return inputs, targets, legal_mask
 
+    def _policyTensorsScores(self, samples, split_name):
+        inputs = torch.tensor(
+            [sample[0] for sample in samples],
+            dtype=torch.float32,
+        )
+        targets = torch.zeros(
+            (len(samples), self.p2.out_features),
+            dtype=torch.float32,
+        )
+        scoreTensor  = torch.zeros(
+                (len(samples), self.p2.out_features),
+                dtype=torch.float32,
+            )
+        legal_mask = torch.zeros_like(targets, dtype=torch.bool)
+        for row, (_, distribution, scores) in enumerate(samples):
+            if not isinstance(distribution, dict) or not distribution:
+                raise ValueError(
+                    f"{split_name} policy target {row} must be a non-empty action map"
+                )
+            for action, probability in distribution.items():
+                if not isinstance(action, int) or not 0 <= action < self.p2.out_features:
+                    raise ValueError(
+                        f"{split_name} policy action index is out of range: {action}"
+                    )
+                if not isinstance(probability, (int, float)) or not torch.isfinite(
+                    torch.tensor(probability)
+                ).item() or probability < 0:
+                    raise ValueError(
+                        f"{split_name} policy target has invalid probability: "
+                        f"{probability}"
+                    )
+                targets[row, action] = probability
+                legal_mask[row, action] = True
+
+            if not isinstance(scores, dict) or not scores:
+                raise ValueError(
+                    f"{split_name} policy target {row} must have a scores dict"
+                )
+
+            for action, score in scores.items():
+                if not isinstance(action, int) or not 0 <= action < self.p2.out_features:
+                    raise ValueError(
+                        f"{split_name} policy action index is out of range in scores dict: {action}"
+                    )
+                if not isinstance(score, (int, float)) or not torch.isfinite(
+                    torch.tensor(score)
+                ).item():
+                    raise ValueError(
+                        f"{split_name} policy target has a score dict with an invalid score: {score}"
+                    )
+                scoreTensor[row, action] = score
+
+            for distAction in distribution.keys():
+                if distAction not in scores:
+                    raise ValueError(f"Missing action from {split_name} policy target {row} with scores: {distAction}")
+                
+            
+        target_mass = targets.sum(dim=1)
+        if not torch.allclose(
+            target_mass,
+            torch.ones_like(target_mass),
+            atol=1e-5,
+            rtol=1e-5,
+        ):
+            raise ValueError(
+                f"{split_name} policy distributions must sum to 1"
+            )
+        return inputs, targets, legal_mask, scoreTensor
+
+    def trainPolicyHead(self,
+        savePath,
+        policyData,
+        policyValidationData,
+        policyLossWeight=0.1,
+        batchSize=64,
+        weightDecay=1e-4,
+        epochs=10,
+        patience=8,
+        restoreBest=True):
+        """Stage 2."""
+        self.eval()
+
+        if policyData:
+            policyInputs, policyTargets, policyLegalMask = self._policyTensors(
+                policyData,
+                "training",
+            )
+        else:
+            raise RuntimeError("Policy data is required")
+
+        if policyValidationData:
+            (
+                policyValidationInputs, policyValidationTargets, policyValidationLegalMask
+            ) = self._policyTensors(policyValidationData, "validation")
+        else:
+            raise RuntimeError("Policy validation data is required")
+
+        if patience < 1:
+            raise ValueError("Patience must be at least 1")
+        
+        def concatenateTensor(tensor, batchSize=batchSize):
+            with torch.no_grad():
+                chunks = []
+                for start in range(0, len(tensor), batchSize):
+                    batch = tensor[start:start + batchSize]
+                    features = self._sharedFeatures(batch)
+                    chunks.append(features)
+                return torch.cat(chunks, dim=0)
+
+        cachedTrain = concatenateTensor(policyInputs, batchSize)
+        cachedValidation = concatenateTensor(policyValidationInputs, batchSize)
+
+        policyLoader = DataLoader(
+                TensorDataset(cachedTrain, policyTargets, policyLegalMask),
+                batch_size=64,
+                shuffle=True,
+            )
+        
+        policyValidationLoader = DataLoader(
+                TensorDataset(cachedValidation, policyValidationTargets, policyValidationLegalMask),
+                batch_size=batchSize,
+                shuffle=False,
+            )
+
+        policyOptimizer = optim.Adam(
+                list(self.p1.parameters()) + list(self.p2.parameters()),
+                lr=0.001,
+                weight_decay=weightDecay,
+            )
+        
+        policyScheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+                policyOptimizer,
+                mode="min",
+                factor=0.5,
+                patience=1,
+                min_lr=1e-6,
+            )
+
+        bestPolicyLoss = (
+            self._validationPolicyMetrics(policyValidationLoader, cached=True)[0]
+            if policyValidationLoader is not None
+            else float("inf")
+        )
+
+        for epoch in range(epochs):
+            runningPolicyLoss = 0.0
+            policyUpdateCount = 0
+            epochMessage = f"Epoch {epoch + 1} / {epochs} "
+
+            for policyFeatures, policyTargets, policyLegalMask in policyLoader:
+                policyOptimizer.zero_grad()
+                _, policyLogits = self._headsFromFeatures(policyFeatures)
+                policyLoss = self._softPolicyLoss(
+                    policyLogits,
+                    policyTargets,
+                    policyLegalMask,
+                )
+                (policyLossWeight * policyLoss).backward()
+                policyOptimizer.step()
+                runningPolicyLoss += (policyLoss.item() * policyFeatures.shape[0])
+                policyUpdateCount += 1
+
+            if policyValidationLoader is not None:
+                validationPolicyLoss, policyAccuracy, topFiveAccuracy, topTwentyAccuracy = (
+                    self._validationPolicyMetrics(policyValidationLoader, cached=True)
+                )
+                epochMessage += (
+                    f"Validation Policy Loss: {validationPolicyLoss:.5f} | "
+                    f"Policy Top-1: {policyAccuracy:.3%} | "
+                    f"Policy Top-5: {topFiveAccuracy:.3%} | "
+                    f"Policy Top-20: {topTwentyAccuracy:.3%} "
+                )
+
+            if validationPolicyLoss is not None:
+                policyScheduler.step(validationPolicyLoss)
+                if validationPolicyLoss < bestPolicyLoss:
+                    bestPolicyLoss = validationPolicyLoss
+                    bestPolicyState = self._policyHeadState()
+                    policyUpdated = True
+                    epochsWithoutPolicyImprovement = 0
+                else:
+                    epochsWithoutPolicyImprovement += 1
+
+            policyActive = (epochsWithoutPolicyImprovement >= patience)
+
+            epochMessage += f"Train loss: {(runningPolicyLoss / len(policyLoader.dataset)):.5f}"
+
+            print(epochMessage)
+            if policyActive:
+                print(f"Early stopping after {epoch + 1} epochs; policy head did not improve its own validation metric.")
+                break
+
+        if restoreBest:
+            if policyUpdated:
+                self.load_state_dict(bestPolicyState, strict=False)
+            if policyValidationLoader is not None:
+                print(
+                    f"Restored best policy head; validation loss: "
+                    f"{bestPolicyLoss:.5f}."
+                )
+
+        torch.save(self.state_dict(), savePath)
+        print("Training complete. Weights saved.")
+
+    def trainPolicyWithScores(self,
+        savePath,
+        policyData,
+        policyValidationData,
+        policyLossWeight=0.1,
+        batchSize=64,
+        weightDecay=1e-4,
+        epochs=10,
+        patience=8,
+        restoreBest=True):
+        """Stage 2."""
+        self.eval()
+
+        if policyData:
+            policyInputs, policyTargets, policyLegalMask, policyScores = self._policyTensorsScores(
+                policyData,
+                "training",
+            )
+        else:
+            raise RuntimeError("Policy data is required")
+
+        if policyValidationData:
+            (
+                policyValidationInputs, policyValidationTargets, policyValidationLegalMask, policyValidationScores
+            ) = self._policyTensorsScores(policyValidationData, "validation")
+        else:
+            raise RuntimeError("Policy validation data is required")
+
+        if patience < 1:
+            raise ValueError("Patience must be at least 1")
+        
+        def concatenateTensor(tensor, batchSize=batchSize):
+            with torch.no_grad():
+                chunks = []
+                for start in range(0, len(tensor), batchSize):
+                    batch = tensor[start:start + batchSize]
+                    features = self._sharedFeatures(batch)
+                    chunks.append(features)
+                return torch.cat(chunks, dim=0)
+
+        cachedTrain = concatenateTensor(policyInputs, batchSize)
+        cachedValidation = concatenateTensor(policyValidationInputs, batchSize)
+
+        policyLoader = DataLoader(
+                TensorDataset(cachedTrain, policyTargets, policyLegalMask, policyScores),
+                batch_size=64,
+                shuffle=True,
+            )
+        
+        policyValidationLoader = DataLoader(
+                TensorDataset(cachedValidation, policyValidationTargets, policyValidationLegalMask, policyValidationScores),
+                batch_size=batchSize,
+                shuffle=False,
+            )
+
+        torch.nn.init.zeros_(self.p2.weight)
+        torch.nn.init.zeros_(self.p2.bias)
+
+        policyOptimizer = optim.Adam(
+                list(self.p1.parameters()) + list(self.p2.parameters()),
+                lr=3e-4,
+                weight_decay=weightDecay,
+            )
+        
+        policyScheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+                policyOptimizer,
+                mode="min",
+                factor=0.5,
+                patience=1,
+                min_lr=1e-6,
+            )
+
+        print(f"Policy Validation Data Length: {len(policyValidationLoader.dataset)}")
+        validationPolicyLoss, policyAccuracy, topFiveAccuracy, topTwentyAccuracy = (
+                self._validationPolicyMetricsScores(policyValidationLoader, cached=True)
+            )
+        print(
+            f"Epoch 0 | Validation Policy Loss: {validationPolicyLoss:.5f} | Policy Top-1: {policyAccuracy:.3%} | Policy Top-5: {topFiveAccuracy:.3%} | Policy Top-20: {topTwentyAccuracy:.3%}"
+        )
+
+        bestPolicyLoss = (
+            validationPolicyLoss
+        )
+
+        bestPolicyState = self._policyHeadState()
+        policyUpdated = True
+
+        for epoch in range(epochs):
+            runningPolicyLoss = 0.0
+            policyUpdateCount = 0
+            epochMessage = f"Epoch {epoch + 1} / {epochs} "
+
+            for policyFeatures, policyTargets, policyLegalMask, batchScores in policyLoader:
+                policyOptimizer.zero_grad()
+                _, policyLogits = self._headsFromFeatures(policyFeatures)
+                policyLogits = policyLogits + POLICY_K * batchScores
+                policyLoss = self._softPolicyLoss(
+                    policyLogits,
+                    policyTargets,
+                    policyLegalMask,
+                )
+                (policyLossWeight * policyLoss).backward()
+                policyOptimizer.step()
+                runningPolicyLoss += (policyLoss.item() * policyFeatures.shape[0])
+                policyUpdateCount += 1
+
+            if policyValidationLoader is not None:
+                validationPolicyLoss, policyAccuracy, topFiveAccuracy, topTwentyAccuracy = (
+                    self._validationPolicyMetricsScores(policyValidationLoader, cached=True)
+                )
+                epochMessage += (
+                    f"| Validation Policy Loss: {validationPolicyLoss:.5f} | "
+                    f"Policy Top-1: {policyAccuracy:.3%} | "
+                    f"Policy Top-5: {topFiveAccuracy:.3%} | "
+                    f"Policy Top-20: {topTwentyAccuracy:.3%} "
+                )
+
+            if validationPolicyLoss is not None:
+                policyScheduler.step(validationPolicyLoss)
+                if validationPolicyLoss < bestPolicyLoss:
+                    bestPolicyLoss = validationPolicyLoss
+                    bestPolicyState = self._policyHeadState()
+                    policyUpdated = True
+                    epochsWithoutPolicyImprovement = 0
+                else:
+                    epochsWithoutPolicyImprovement += 1
+
+            policyActive = (epochsWithoutPolicyImprovement >= patience)
+
+            epochMessage += f"Train loss: {(runningPolicyLoss / len(policyLoader.dataset)):.5f}"
+
+            print(epochMessage)
+            if policyActive:
+                print(f"Early stopping after {epoch + 1} epochs; policy head did not improve its own validation metric.")
+                break
+
+        if restoreBest:
+            if policyUpdated:
+                self.load_state_dict(bestPolicyState, strict=False)
+            if policyValidationLoader is not None:
+                print(
+                    f"Restored best policy head; validation loss: "
+                    f"{bestPolicyLoss:.5f}."
+                )
+
+        torch.save(self.state_dict(), savePath)
+        print("Training complete. Weights saved.")
+
     @staticmethod
     def _softPolicyLoss(logits, targets, legal_mask):
         masked_logits = logits.masked_fill(
@@ -484,6 +910,46 @@ class Network(nn.Module):
             print("Value weights restored; policy head initialized randomly.")
         else:
             print("Weights restored.")
+
+    @classmethod
+    def specificBuild(cls, path):
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"Checkpoint does not exist: {path}")
+        print("Checking build...")
+        state = torch.load(path, map_location="cpu", weights_only=True)
+        if isinstance(state, dict) and "stateDict" in state:
+            state = state["stateDict"]
+        if "l3.weight" not in state:
+            raise KeyError("Missing 'l3.weight' in checkpoint")
+        width = state["l3.weight"].shape[0]
+        new = cls(valSize=width)
+        new.loadModel(path)
+        return new
+
+    @classmethod
+    def widen(cls, path, outPath):
+        """Widen the network based on the checkpoint at the given path to valSize=256."""
+        old = cls.specificBuild(path)
+        new = cls(valSize=256)
+        state = old.state_dict()
+        filtered = {k: v for k, v in state.items() if k not in ["l3.weight", "l3.bias", "l4.weight", "l4.bias"]}
+        filteredState = new.load_state_dict(filtered, strict=False)
+
+        with torch.no_grad():
+            new.l3.weight[:128] = old.l3.weight
+            new.l3.bias[:128] = old.l3.bias
+            new.l3.bias[128:] = 0
+            new.l4.weight[:, :128] = old.l4.weight
+            new.l4.weight[:, 128:] = 0
+            new.l4.bias.copy_(old.l4.bias)
+
+        torch.save(new.state_dict(), outPath)
+
+        print(f"Widening completed. Saved to {outPath}.")
+
+        return new
+
+
 
 def fromExport(line):
     parts = line.strip().split()
@@ -595,5 +1061,88 @@ def canonicalizeFeatures(features):
 
     return features
 
+def createDuplicate(features, symmetryIdx):
+    """ 0: identity
+        1:	left-right mirror
+        2:	up-down mirror
+        3:	rotate 180°
+        4:	transpose (reflect across the main diagonal)
+        5:	rotate 90° clockwise
+        6:	rotate 90° counterclockwise
+        7:	reflect across the anti-diagonal """
+    fCopy = copy.deepcopy(features)
+    match symmetryIdx:
+        case 0:
+            return fCopy
+        case 1:
+            for r in range(12):
+                for c in range(6):
+                    # stones
+                    fCopy[0][r][11 - c], fCopy[0][r][c] = fCopy[0][r][c], fCopy[0][r][11 - c]
+                    fCopy[1][r][11 - c], fCopy[1][r][c] = fCopy[1][r][c], fCopy[1][r][11 - c]
 
-    
+                    # hSticks
+                    fCopy[2][r][10 - c], fCopy[2][r][c] = fCopy[2][r][c], fCopy[2][r][10 - c]
+                    fCopy[3][r][10 - c], fCopy[3][r][c] = fCopy[3][r][c], fCopy[3][r][10 - c]
+
+                    # vSticks
+                    fCopy[4][r][11 - c], fCopy[4][r][c] = fCopy[4][r][c], fCopy[4][r][11 - c]
+                    fCopy[5][r][11 - c], fCopy[5][r][c] = fCopy[5][r][c], fCopy[5][r][11 - c]
+
+                    # flip
+                    fCopy[13][r][11 - c], fCopy[13][r][c] = fCopy[13][r][c], fCopy[13][r][11 - c]
+
+            return fCopy
+        case 2:
+            for r in range(6):
+                for c in range(12):
+                    # stones
+                    fCopy[0][11 - r][c], fCopy[0][r][c] = fCopy[0][r][c], fCopy[0][11 - r][ c]
+                    fCopy[1][11 - r][c], fCopy[1][r][c] = fCopy[1][r][c], fCopy[1][11 - r][c]
+
+                    # hSticks
+                    fCopy[2][11 - r][c], fCopy[2][r][c] = fCopy[2][r][c], fCopy[2][11 - r][c]
+                    fCopy[3][11 - r][c], fCopy[3][r][c] = fCopy[3][r][c], fCopy[3][11 - r][c]
+
+                    # vSticks
+                    fCopy[4][10 - r][c], fCopy[4][r][c] = fCopy[4][r][c], fCopy[4][10 - r][c]
+                    fCopy[5][10 - r][c], fCopy[5][r][c] = fCopy[5][r][c], fCopy[5][10 - r][c]
+
+                    # flip
+                    fCopy[13][11 - r][c], fCopy[13][r][c] = fCopy[13][r][c], fCopy[13][11 - r][c]
+
+            return fCopy
+        case 3:
+            lr = createDuplicate(fCopy, 1)
+            ud = createDuplicate(lr, 2)
+
+            return ud
+        case 4:
+            a = np.array(fCopy)
+            out = a.copy()
+            out[0] = a[0].T
+            out[1] = a[1].T
+            out[2] = a[4].T
+            out[3] = a[5].T
+            out[4] = a[2].T
+            out[5] = a[3].T
+            out[13] = a[13].T
+
+            return out.tolist()
+        case 5:
+            transpose = createDuplicate(fCopy, 4)
+            lr = createDuplicate(transpose, 1)
+            return lr
+        case 6:
+            transpose = createDuplicate(fCopy, 4)
+            ud = createDuplicate(transpose, 2)
+            return ud
+        case 7:
+            transpose = createDuplicate(fCopy, 4)
+            rotate = createDuplicate(transpose, 3)
+            return rotate
+        case _:
+            raise ValueError(f"Cannot create duplicate with invalid symmetry index: {symmetryIdx}")
+            
+
+
